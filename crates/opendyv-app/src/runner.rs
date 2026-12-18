@@ -26,7 +26,7 @@ use opendyv_platform::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery,
     DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop, GhostPreview,
     GhostTarget, H264ScreenCapturer, InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy, Lens,
-    LensSlot, LensTarget, MissingSource, OverlayLink, OverlayState, PictureSize, PlatformError, PolicyEdit,
+    LensSlot, LensSource, LensTarget, MissingSource, OverlayLink, OverlayState, PictureSize, PlatformError, PolicyEdit,
     PolicyOrigin, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, PrivacyPolicyState, RegionKind, RuleMode,
     ScreenGuards, Shield, Unavailable, WindowRect, WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker,
     WindowTrackingCapability, detect_display_server, detect_input_backend, list_displays_detailed, staleness_limit,
@@ -43,7 +43,7 @@ use opendyv_transceiver::{
 pub use shutdown::ShutdownReason;
 use shutdown::{Interrupts, SessionEnd};
 
-use crate::preferences::{PrivacyError, PrivacyOptions};
+use crate::preferences::{PrivacyError, PrivacyOptions, resolve_lens_choice};
 use crate::privacy_args::{LensChoice, SessionLens};
 
 const MAX_PENDING_EVENTS: usize = 64;
@@ -793,7 +793,7 @@ impl SessionCapture {
         preview: GhostPreview,
         overlay: (Arc<OverlayState>, Option<OverlayLink>),
         privacy: Arc<PrivacyMaskProvider>,
-        lens: Option<(SessionLens, Arc<LensSlot>)>,
+        lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         max_width: u32,
         fps: u32,
         cancel: &AtomicBool,
@@ -801,7 +801,7 @@ impl SessionCapture {
         let display = target.display;
         let video = match (&target.ghost, &lens) {
             (Some(ghost), _) => ghost.open_capture(max_width, fps, preview)?,
-            (None, Some((SessionLens::Portal, _))) => H264ScreenCapturer::open_portal_window_cancellable(
+            (None, Some((SessionLens::Portal, _, _))) => H264ScreenCapturer::open_portal_window_cancellable(
                 opendyv_platform::CaptureTarget::Display(display.clone()),
                 max_width,
                 fps,
@@ -822,7 +822,7 @@ impl SessionCapture {
         ghost: bool,
         overlay: (Arc<OverlayState>, Option<OverlayLink>),
         privacy: Arc<PrivacyMaskProvider>,
-        lens: Option<(SessionLens, Arc<LensSlot>)>,
+        lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
         let mut capture = Self { video, display };
@@ -832,12 +832,17 @@ impl SessionCapture {
         if let Some(link) = desktop {
             capture.video.set_desktop_overlay(link);
         }
-        if let Some((lens, slot)) = lens {
-            if let SessionLens::Desktop(scope) = lens {
-                let rect = WindowRect::from(&capture.display);
-                let encoded = capture.video.lens_frame_size(rect)?;
-                slot.show(scope, rect, encoded)
-                    .map_err(|err| PlatformError::Capture(format!("cannot start the App Lens: {err}")))?;
+        if let Some((lens, source, slot)) = lens {
+            match lens {
+                SessionLens::Desktop(scope) => {
+                    let rect = WindowRect::from(&capture.display);
+                    let encoded = capture.video.lens_frame_size(rect)?;
+                    slot.show_with_source(scope, rect, encoded, source)
+                        .map_err(|err| PlatformError::Capture(format!("cannot start the App Lens: {err}")))?;
+                }
+                SessionLens::Portal => {
+                    slot.set_portal_source(source);
+                }
             }
             capture.video.set_lens(slot);
         } else {
@@ -997,6 +1002,8 @@ const FLAGS_ONLY_RESTRICT: &str = "Privacy flags only add restrictions to the ac
 pub(crate) struct SessionPrivacy {
     provider: Arc<PrivacyMaskProvider>,
     lens: Option<SessionLens>,
+    lens_source: Option<LensSource>,
+    pending_launcher_policy: Option<(crate::preferences::LauncherSlot, Arc<crate::preferences::LauncherPolicy>)>,
     _windows: Option<WindowRefresh>,
     _curtain: Option<crate::preferences::CurtainBinding>,
 }
@@ -1007,17 +1014,41 @@ pub(crate) struct SessionBindMeta {
     pub is_ghost: bool,
     pub ghost_dbus: Option<String>,
     pub cli_lens_locked: bool,
+    pub resolve_lens: bool,
+    pub defer_lens: bool,
+    pub defer_launcher_policy: bool,
+    pub refuse_saved_lens: Option<(&'static str, &'static str)>,
 }
 
 impl Default for SessionBindMeta {
     fn default() -> Self {
-        Self { max_width: 1280, video_enabled: true, is_ghost: false, ghost_dbus: None, cli_lens_locked: false }
+        Self {
+            max_width: 1280,
+            video_enabled: true,
+            is_ghost: false,
+            ghost_dbus: None,
+            cli_lens_locked: false,
+            resolve_lens: true,
+            defer_lens: false,
+            defer_launcher_policy: false,
+            refuse_saved_lens: None,
+        }
     }
 }
 
 impl SessionPrivacy {
+    #[cfg(test)]
     pub(crate) fn validate_options(options: &PrivacyOptions) -> Result<()> {
         Self::effective_policy(options).map(|_| ())
+    }
+
+    pub(crate) fn validate_procedure_options(options: &PrivacyOptions) -> Result<()> {
+        let policy = Self::effective_policy(options)?;
+        refuse_saved_lens_for_non_video(
+            policy.load().policy(),
+            "a procedure",
+            "procedures use full-display coordinates and cannot enforce a lens",
+        )
     }
 
     pub(crate) fn effective_policy(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
@@ -1061,6 +1092,7 @@ impl SessionPrivacy {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn bind(
         options: &PrivacyOptions,
         tracker: Result<Box<dyn WindowTracker>, String>,
@@ -1076,7 +1108,30 @@ impl SessionPrivacy {
         display: &DisplayInfo,
         fps: u32,
     ) -> Result<Self> {
-        Self::bind_inner(options, tracker, display, fps, SessionBindMeta::default(), true).await
+        let meta = SessionBindMeta {
+            resolve_lens: false,
+            refuse_saved_lens: Some((
+                "a procedure",
+                "procedures use full-display coordinates and cannot enforce a lens",
+            )),
+            ..SessionBindMeta::default()
+        };
+        Self::bind_inner(options, tracker, display, fps, meta, true).await
+    }
+
+    pub(crate) async fn bind_for_exec(
+        options: &PrivacyOptions,
+        tracker: Result<Box<dyn WindowTracker>, String>,
+        display: &DisplayInfo,
+        fps: u32,
+    ) -> Result<Self> {
+        let meta = SessionBindMeta {
+            video_enabled: false,
+            resolve_lens: false,
+            refuse_saved_lens: Some(("opendyv exec", "exec streams no video and cannot enforce a lens")),
+            ..SessionBindMeta::default()
+        };
+        Self::bind_inner(options, tracker, display, fps, meta, false).await
     }
 
     pub(crate) async fn bind_with_meta(
@@ -1099,6 +1154,9 @@ impl SessionPrivacy {
     ) -> Result<Self> {
         let publisher = WindowSnapshotPublisher::new();
         let policy = Self::policy_handle(options)?;
+        if let Some((command, why)) = meta.refuse_saved_lens {
+            refuse_saved_lens_for_non_video(policy.load().policy(), command, why)?;
+        }
         if meta.is_ghost {
             if let Some(masks) = &options.launcher_masks {
                 masks
@@ -1135,29 +1193,46 @@ impl SessionPrivacy {
             let (tx, rx) = std::sync::mpsc::channel();
             (Arc::new(crate::preferences::WindowRefreshControl::new(tx)), rx)
         });
-        if let Some(slot) = &options.launcher_policy {
+        let mut pending_launcher_policy = options.launcher_policy.as_ref().map(|slot| {
             let window_source = tracker
                 .as_ref()
                 .ok()
                 .filter(|tracker| tracker.capability() == opendyv_platform::WindowTrackingCapability::Full)
                 .and_then(|tracker| tracker.source());
-            let _ = slot.set(Arc::new(crate::preferences::LauncherPolicy {
-                provider: provider.clone(),
-                display: display.clone(),
-                fps,
-                max_width: meta.max_width,
-                video_enabled: meta.video_enabled,
-                cli_lens_locked: meta.cli_lens_locked || options.lens.is_some(),
-                is_ghost: meta.is_ghost,
-                window_source,
-                window_refresh: refresh_channel.as_ref().map(|(control, _)| Arc::clone(control)),
-            }));
+            (
+                Arc::clone(slot),
+                Arc::new(crate::preferences::LauncherPolicy {
+                    provider: provider.clone(),
+                    display: display.clone(),
+                    fps,
+                    max_width: meta.max_width,
+                    video_enabled: meta.video_enabled,
+                    cli_lens_locked: meta.cli_lens_locked || options.lens.is_some(),
+                    is_ghost: meta.is_ghost,
+                    window_source,
+                    window_refresh: refresh_channel.as_ref().map(|(control, _)| Arc::clone(control)),
+                }),
+            )
+        });
+        if !meta.defer_launcher_policy
+            && let Some((slot, launcher_policy)) = pending_launcher_policy.take()
+        {
+            let _ = slot.set(launcher_policy);
         }
         let check = Arc::clone(&provider);
         if let Err(missing) = tokio::task::spawn_blocking(move || check.check_shields()).await? {
             bail!("{}", refusal(missing, None));
         }
-        let desktop_lens = options.lens.as_ref().filter(|choice| !choice.is_portal());
+        let effective_lens = resolve_lens_choice(
+            options.lens.as_ref(),
+            options.session_lens.as_ref(),
+            provider.policy().load().policy(),
+        );
+        let desktop_lens = meta
+            .resolve_lens
+            .then_some(effective_lens.as_ref())
+            .flatten()
+            .filter(|resolved| !resolved.choice.is_portal());
         let tracker = match tracker {
             Ok(tracker) => {
                 let publisher = publisher.clone();
@@ -1174,28 +1249,47 @@ impl SessionPrivacy {
         if let Err(missing) = tokio::task::spawn_blocking(move || check.check_sources(&bound_display, fps)).await? {
             bail!("{}", refusal(missing, tracker.as_ref().err()));
         }
-        let lens =
-            options.lens.as_ref().map(|choice| resolve_lens(choice, tracker.as_deref(), &publisher)).transpose()?;
+        let (lens, lens_source) = if meta.resolve_lens {
+            match &effective_lens {
+                Some(resolved) => {
+                    (Some(resolve_lens(&resolved.choice, tracker.as_deref(), &publisher)?), resolved.source)
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let windows = match (tracker, refresh_channel) {
             (Ok(tracker), Some((control, rx))) => Some(WindowRefresh::spawn(
                 tracker,
                 Arc::clone(&provider),
                 display.clone(),
                 fps,
-                desktop_lens.is_some() || meta.cli_lens_locked || track_spatial,
+                desktop_lens.is_some() || meta.cli_lens_locked || meta.defer_lens || track_spatial,
                 control,
                 rx,
             )?),
             _ => None,
         };
-        Ok(Self { provider, lens, _windows: windows, _curtain: curtain })
+        Ok(Self { provider, lens, lens_source, pending_launcher_policy, _windows: windows, _curtain: curtain })
     }
 
-    /// Resolves a CLI App Lens or Workspace Lens against the ghost compositor's live tracker after
-    /// `--launch` applications have been started, waiting briefly for launched windows to map.
+    /// Exposes the bound session's live [`LauncherPolicy`] to the GUI/MCP only after startup
+    /// capture has installed any initial lens, preventing a live profile switch during startup
+    /// from being overwritten by the initial lens.
+    pub(crate) fn publish_launcher_policy(&mut self) {
+        if let Some((slot, policy)) = self.pending_launcher_policy.take() {
+            let _ = slot.set(policy);
+        }
+    }
+
+    /// Resolves a CLI or saved-profile App Lens or Workspace Lens against the ghost compositor's
+    /// live tracker after `--launch` applications have been started, waiting briefly for launched
+    /// windows to map.
     async fn resolve_launched_lens(
         &mut self,
         choice: &LensChoice,
+        source: Option<LensSource>,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ) -> Result<bool> {
         let flag = choice.flag();
@@ -1216,6 +1310,7 @@ impl SessionPrivacy {
                     WindowTrackingCapability::Full => match choice.resolve(&snapshot) {
                         Ok(lens) => {
                             self.lens = Some(lens);
+                            self.lens_source = source;
                             return Ok(true);
                         }
                         Err(err) if Instant::now() >= deadline => {
@@ -1244,6 +1339,11 @@ impl SessionPrivacy {
         self.lens.as_ref()
     }
 
+    /// Where the session's initial lens came from (`flag` or `profile`), if any.
+    pub(crate) fn lens_source(&self) -> Option<LensSource> {
+        self.lens_source
+    }
+
     /// The bound mask provider, shared with capture, input, and procedure observation checks.
     pub(crate) fn provider(&self) -> &Arc<PrivacyMaskProvider> {
         &self.provider
@@ -1263,6 +1363,19 @@ impl SessionPrivacy {
             settle: FOCUS_SETTLE,
         }
     }
+}
+
+/// Refuses non-video local commands (`exec`, `procedure`) when the selected privacy profile has a
+/// saved App Lens, so they never silently ignore the saved lens and inject input outside it.
+fn refuse_saved_lens_for_non_video(policy: &opendyv_platform::PrivacyPolicy, command: &str, why: &str) -> Result<()> {
+    if let Some(lens) = &policy.lens {
+        bail!(
+            "cannot run {command} while the active privacy profile has a saved App Lens ({}): {why}. Choose a \
+             profile without a lens with --privacy-profile, or clear the profile's lens",
+            lens.kind().name()
+        );
+    }
+    Ok(())
 }
 
 /// Names the windows `choice` means in the tracker's latest reading, or says why this session
@@ -6204,8 +6317,20 @@ async fn run_on_desktop(
     end: &SessionEnd,
 ) -> Result<()> {
     let on_desktop = ghost.is_none();
-    if let Some(choice) = &opts.privacy.lens {
-        check_lens_session(choice, opts.no_video, on_desktop)?;
+    let mut bind_privacy = opts.privacy.clone();
+    if bind_privacy.preferences.is_none() {
+        let prefs = bind_privacy.load_preferences().map_err(|_| anyhow!(UNUSABLE_PREFERENCES))?;
+        bind_privacy.preferences = Some(prefs);
+    }
+    let startup_policy = SessionPrivacy::policy_handle(&bind_privacy)?;
+    let effective_lens = resolve_lens_choice(
+        bind_privacy.lens.as_ref(),
+        bind_privacy.session_lens.as_ref(),
+        startup_policy.load().policy(),
+    );
+    drop(startup_policy);
+    if let Some(resolved) = &effective_lens {
+        check_lens_session(&resolved.choice, opts.no_video, on_desktop)?;
     }
     let (mut config, preview, launcher) = match ghost {
         Some((desktop, ghost)) => {
@@ -6216,7 +6341,7 @@ async fn run_on_desktop(
             (target.executor_config(opts.dry_run), ghost.preview, desktop.map(|desktop| (desktop, ghost.launch)))
         }
         None => {
-            let dry_run = injects_nothing(opts.dry_run, opts.privacy.lens.as_ref());
+            let dry_run = injects_nothing(opts.dry_run, effective_lens.as_ref().map(|resolved| &resolved.choice));
             let (force_backend, display) = launch_display(dry_run, opts.no_video)?;
             let config = ExecutorConfig { dry_run, display, ghost: None, force_backend, privacy: None };
             (config, GhostPreview::default(), None)
@@ -6243,20 +6368,20 @@ async fn run_on_desktop(
     #[cfg(not(target_os = "linux"))]
     let ghost_dbus = None;
     let deferred_lens = if !on_desktop && launcher.as_ref().is_some_and(|(_, launch)| !launch.is_empty()) {
-        opts.privacy.lens.clone()
+        effective_lens.clone()
     } else {
         None
     };
-    let mut bind_privacy = opts.privacy.clone();
-    if deferred_lens.is_some() {
-        bind_privacy.lens = None;
-    }
     let meta = SessionBindMeta {
         max_width: opts.max_width,
         video_enabled: !opts.no_video,
         is_ghost: !on_desktop,
         ghost_dbus,
         cli_lens_locked: opts.privacy.lens.is_some(),
+        resolve_lens: deferred_lens.is_none(),
+        defer_lens: deferred_lens.is_some(),
+        defer_launcher_policy: true,
+        refuse_saved_lens: None,
     };
     let mut privacy = tokio::select! {
         biased;
@@ -6274,8 +6399,8 @@ async fn run_on_desktop(
             desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
         }
     }
-    if let Some(choice) = &deferred_lens
-        && !privacy.resolve_launched_lens(choice, &mut shutdown).await?
+    if let Some(resolved) = &deferred_lens
+        && !privacy.resolve_launched_lens(&resolved.choice, resolved.source, &mut shutdown).await?
     {
         return Ok(());
     }
@@ -6283,10 +6408,14 @@ async fn run_on_desktop(
     let overlay = hooks.as_ref().map(|hooks| hooks.overlay.clone()).unwrap_or_default();
     let executor = DesktopCommandExecutor::new(config.clone(), Arc::clone(&overlay))?;
     let lens = match privacy.lens() {
-        Some(lens) => Some((lens.clone(), executor.lens().context("an App Lens needs the session's privacy gate")?)),
+        Some(lens) => Some((
+            lens.clone(),
+            privacy.lens_source(),
+            executor.lens().context("an App Lens needs the session's privacy gate")?,
+        )),
         None => None,
     };
-    let lens_slot = lens.as_ref().map(|(_, slot)| Arc::clone(slot)).or_else(|| executor.lens());
+    let lens_slot = lens.as_ref().map(|(_, _, slot)| Arc::clone(slot)).or_else(|| executor.lens());
     let report: OverlayReport = {
         let observe = hooks.as_ref().map(|hooks| Arc::clone(&hooks.observe));
         let (video, preview) = (!opts.no_video, opts.launcher);
@@ -6358,6 +6487,7 @@ async fn run_on_desktop(
             return other.map(|_| ());
         }
     };
+    privacy.publish_launcher_policy();
     let mut loop_config = EventLoopConfig {
         dry_run: opts.dry_run,
         send_telemetry_reports: opts.send_telemetry_reports,
@@ -6454,7 +6584,7 @@ async fn run_on_desktop(
     };
 
     if let Some(lens) = privacy.lens() {
-        loop_config.local_note(lens_notice(lens));
+        loop_config.local_note(&lens_notice(lens, privacy.lens_source()));
     }
     let observe = loop_config.observe.clone();
     let result = run_managed_session_with_audio(
@@ -6487,6 +6617,10 @@ async fn run_on_desktop(
 /// Wayland windows, never the ghost compositor).
 fn check_lens_session(choice: &LensChoice, no_video: bool, on_desktop: bool) -> Result<()> {
     let flag = choice.flag();
+    ensure!(
+        !(choice.is_portal() && choice.children),
+        "{flag}: --lens-children needs a window, app or workspace lens, since the portal streams only the window you pick"
+    );
     ensure!(!no_video, "{flag} shares only what the video shows, so it needs video; turn video on or drop {flag}");
     if !on_desktop {
         ensure!(
@@ -6509,21 +6643,26 @@ fn check_lens_session(choice: &LensChoice, no_video: bool, on_desktop: bool) -> 
     Ok(())
 }
 
-const PORTAL_WATCH_ONLY: &str = "App Lens: the portal window is watch-only. The model sees it, but every input except \
-                                 release is refused with lens_unanchored, since the portal never says where the window \
-                                 is. To let the model act in one app, use --app-lens with an app or window id on X11 or \
-                                 sway, or run it on a --ghost desktop";
+const PORTAL_WATCH_ONLY_DETAIL: &str = "the portal window is watch-only. The model sees it, but every input except \
+                                        release is refused with lens_unanchored, since the portal never says where the \
+                                        window is. To let the model act in one app, use --app-lens with an app or \
+                                        window id on X11 or sway, or run it on a --ghost desktop";
 
-fn lens_notice(lens: &SessionLens) -> &'static str {
-    match lens {
-        SessionLens::Portal => PORTAL_WATCH_ONLY,
+fn lens_notice(lens: &SessionLens, source: Option<LensSource>) -> String {
+    let prefix = match source {
+        Some(source) => format!("App Lens (from {}): ", source.name()),
+        None => "App Lens: ".to_owned(),
+    };
+    let detail = match lens {
+        SessionLens::Portal => PORTAL_WATCH_ONLY_DETAIL,
         SessionLens::Desktop(scope) => match scope.target {
-            LensTarget::Window(_) => "App Lens: sharing one window. Input outside it is refused",
-            LensTarget::App(_) => "App Lens: sharing one app's windows. Input outside them is refused",
-            LensTarget::Workspace(_) => "App Lens: sharing one workspace. Input outside it is refused",
-            LensTarget::PortalWindow => PORTAL_WATCH_ONLY,
+            LensTarget::Window(_) => "sharing one window. Input outside it is refused",
+            LensTarget::App(_) => "sharing one app's windows. Input outside them is refused",
+            LensTarget::Workspace(_) => "sharing one workspace. Input outside it is refused",
+            LensTarget::PortalWindow => PORTAL_WATCH_ONLY_DETAIL,
         },
-    }
+    };
+    format!("{prefix}{detail}")
 }
 
 /// One `/privacy` line on the session's lens. It names no app, window or workspace.
@@ -6535,6 +6674,11 @@ fn lens_summary(lens: &Lens) -> String {
         LensTarget::PortalWindow => "a portal window",
     };
     let children = if lens.scope().children { " with its child windows" } else { "" };
+    let source = match lens.source() {
+        Some(LensSource::Flag) => ", from flag",
+        Some(LensSource::Profile) => ", from profile",
+        None => "",
+    };
     let size = lens.encoded().map(|size| format!("{}x{}", size.width, size.height));
     let state = match (lens.pause_reason(), size) {
         (Some(reason), _) => format!("paused {}", reason.caption()),
@@ -6542,7 +6686,7 @@ fn lens_summary(lens: &Lens) -> String {
         (None, Some(size)) => format!("shown at {size}"),
         (None, None) => "paused".into(),
     };
-    format!("app lens: {target}{children}, {state}")
+    format!("app lens: {target}{children}{source}, {state}")
 }
 
 async fn read_reply(prompt: &str) -> Result<String> {

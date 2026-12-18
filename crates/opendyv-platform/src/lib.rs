@@ -40,7 +40,10 @@ pub use input::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
     InputBackendKind, InputOutcome, InputPrivacy, detect_input_backend,
 };
-pub use lens::{Lens, LensError, LensPause, LensScope, LensSlot, LensStep, LensTarget, LensTransform};
+pub use lens::{
+    Lens, LensError, LensPause, LensScope, LensSlot, LensSource, LensStep, LensTarget, LensTransform,
+    LensTransitionGuard,
+};
 pub use linux_probe::{
     GhostReadiness, LinuxAudioProbe, LinuxCapabilities, LinuxPerfunctedProbe, LinuxPipeWireProbe, LinuxPortalProbe,
     LinuxSessionProbe, LinuxUinputProbe, LinuxX11Probe, LinuxYdotoolProbe, PlatformReadiness, PortalRemoteDesktopProbe,
@@ -54,12 +57,12 @@ pub use overlay::{
 };
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, CurtainHook, DenyMatch, DesktopRect,
-    EncodedMask, ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, MaskGeometry, MaskPlan,
-    MaskSource, MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow, PixelRect, PolicyEdit,
-    PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicy,
-    PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, RegionKind, RegionMask, Reveal, RevealFor, RevealTarget,
-    RuleMode, RuleScope, ScreenGuard, ScreenGuards, SensitiveAppPreset, Shield, SourceFault, Unavailable,
-    WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
+    EncodedMask, ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, LensAppField,
+    MaskGeometry, MaskPlan, MaskSource, MaskStyle, Masker, MissingSource, NormalizedRect, Outline, PendingWindow,
+    PixelRect, PolicyEdit, PolicyError, PolicyLock, PolicyOrigin, PolicyRefusal, PrivacyHealth, PrivacyMaskProvider,
+    PrivacyPolicy, PrivacyPolicyHandle, PrivacyPolicyState, PrivacyProfile, ProfileLens, ProfileLensKind, RegionKind,
+    RegionMask, Reveal, RevealFor, RevealTarget, RuleMode, RuleScope, ScreenGuard, ScreenGuards, SensitiveAppPreset,
+    Shield, SourceFault, Unavailable, WindowIdentity, WindowScope, paint_region_preview, staleness_limit,
 };
 pub use window_picker::{
     FallbackAppEntry, FallbackAppSource, PickError, PickOptions, PickOutcome, PickedWindow, PickerCancellation,

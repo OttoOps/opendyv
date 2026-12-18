@@ -277,20 +277,31 @@ async fn final_frame(target: &GhostTarget, width: u32, privacy_options: &Privacy
         is_ghost: true,
         ghost_dbus,
         cli_lens_locked: options.lens.is_some(),
+        ..SessionBindMeta::default()
     };
     let privacy = SessionPrivacy::bind_with_meta(&options, tracker, target.display(), 4, meta).await?;
     let provider = Arc::clone(privacy.provider());
     let lens = privacy.lens().cloned();
+    let lens_source = privacy.lens_source();
     let target = target.clone();
     let frame = tokio::task::spawn_blocking(move || -> Result<Arc<GhostFrame>> {
         let preview = GhostPreview::default();
         let mut capture = target.open_capture(width, 4, preview.clone())?;
         capture.set_privacy(Arc::clone(&provider));
         let slot = Arc::clone(provider.lens());
-        if let Some(SessionLens::Desktop(scope)) = lens {
-            let rect = opendyv_platform::WindowRect::from(target.display());
-            let encoded = capture.lens_frame_size(rect)?;
-            slot.show(scope, rect, encoded).map_err(|err| anyhow!("cannot start the App Lens: {err}"))?;
+        match lens {
+            Some(SessionLens::Desktop(scope)) => {
+                let rect = opendyv_platform::WindowRect::from(target.display());
+                let encoded = capture.lens_frame_size(rect)?;
+                slot.show_with_source(scope, rect, encoded, lens_source)
+                    .map_err(|err| anyhow!("cannot start the App Lens: {err}"))?;
+            }
+            Some(SessionLens::Portal) => {
+                anyhow::bail!(
+                    "--app-lens portal cannot be used with --ghost; ghost desktops do not run a desktop portal"
+                );
+            }
+            None => {}
         }
         capture.set_lens(slot);
         capture.capture_and_encode()?;

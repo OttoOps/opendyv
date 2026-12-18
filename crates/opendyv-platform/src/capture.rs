@@ -609,6 +609,9 @@ impl H264ScreenCapturer {
             return;
         }
         let (Some(slot), Some(stage)) = (&self.lens, &self.privacy) else { return };
+        if slot.in_transition() {
+            return;
+        }
         let (Some(lens), Some(windows)) = (slot.load(), stage.windows()) else { return };
         let display = WindowRect::from(&self.display);
         let wanted = match lens.follow(&windows.load(), display, Instant::now(), staleness_limit(self.fps)) {
@@ -798,28 +801,33 @@ impl H264ScreenCapturer {
                 Some(encoded)
             }
         };
+        let in_transition = self.lens.as_ref().is_some_and(|slot| slot.in_transition());
         let lens = self.lens.as_ref().and_then(|slot| slot.load());
-        if lens.is_some() && self.privacy.is_none() {
+        if (lens.is_some() || in_transition) && self.privacy.is_none() {
             return Err(PlatformError::Capture("an App Lens needs a privacy mask stage".into()));
         }
-        let view = match (lens.as_deref(), window_size) {
-            (Some(lens), Some(encoded))
-                if *lens.target() == LensTarget::PortalWindow
-                    && lens.is_unanchored()
-                    && lens.encoded() == Some(encoded) =>
-            {
-                LensView::Unanchored(lens)
+        let view = if in_transition {
+            LensView::Paused(None)
+        } else {
+            match (lens.as_deref(), window_size) {
+                (Some(lens), Some(encoded))
+                    if *lens.target() == LensTarget::PortalWindow
+                        && lens.is_unanchored()
+                        && lens.encoded() == Some(encoded) =>
+                {
+                    LensView::Unanchored(lens)
+                }
+                (lens, Some(_)) => LensView::Paused(lens.and_then(Lens::pause_reason)),
+                (None, None) => LensView::Off,
+                (Some(lens), None) if lens.is_unanchored() => LensView::Paused(None),
+                (Some(lens), None) => match lens
+                    .transform()
+                    .and_then(|&transform| self.lens_crop(&transform, (src_w, src_h)).map(|crop| (transform, crop)))
+                {
+                    Some((transform, crop)) => LensView::Shown(lens, transform, crop),
+                    None => LensView::Paused(lens.pause_reason()),
+                },
             }
-            (lens, Some(_)) => LensView::Paused(lens.and_then(Lens::pause_reason)),
-            (None, None) => LensView::Off,
-            (Some(lens), None) if lens.is_unanchored() => LensView::Paused(None),
-            (Some(lens), None) => match lens
-                .transform()
-                .and_then(|&transform| self.lens_crop(&transform, (src_w, src_h)).map(|crop| (transform, crop)))
-            {
-                Some((transform, crop)) => LensView::Shown(lens, transform, crop),
-                None => LensView::Paused(lens.pause_reason()),
-            },
         };
         let (new_target_w, new_target_h) = match &view {
             LensView::Off | LensView::Unanchored(_) => {

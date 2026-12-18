@@ -167,8 +167,9 @@ impl Session {
         let masks = Arc::new(LauncherMasks::on_desktop());
         options.privacy.launcher_masks = Some(Arc::clone(&masks));
         let ghost = options.ghost.is_some();
+        let cli_lens = options.privacy.lens.clone();
         Self {
-            preferences: super::preferences::Panel::new(masks, ghost),
+            preferences: super::preferences::Panel::new(masks, ghost, cli_lens),
             masks: super::mask_editor::MaskEditor::default(),
             app_picker: super::app_picker::AppPicker::default(),
             record: options.record_procedure,
@@ -353,6 +354,11 @@ impl Session {
     pub fn poll(&mut self, ctx: &egui::Context) {
         let live_session = self.preferences.live_session();
         self.app_picker.poll(ctx, live_session.as_deref(), self.active(), self.ghost());
+        if let Some(live) = live_session.as_deref()
+            && self.preferences.wants_windows()
+        {
+            live.set_watching_windows(true);
+        }
         let (escape, close) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().close_requested()));
         if close || (escape && !self.app_picker.handle_escape()) {
             self.stop();
@@ -448,7 +454,7 @@ impl Session {
         if let Some(lens) = lens_override
             && options.privacy.lens.is_none()
         {
-            options.privacy.lens = Some(lens);
+            options.privacy.session_lens = Some(lens);
         }
         let policy = Arc::default();
         options.privacy.launcher_policy = Some(Arc::clone(&policy));

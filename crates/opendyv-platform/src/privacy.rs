@@ -6,6 +6,9 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
+use crate::lens::LensSource;
+use crate::window_tracking::WindowId;
+
 pub(crate) mod a11y;
 mod guard;
 mod health;
@@ -1031,6 +1034,168 @@ impl fmt::Display for PrivacyProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensAppField {
+    AppId,
+    WmClass,
+    Executable,
+    BundleId,
+}
+
+impl LensAppField {
+    pub const ALL: [Self; 4] = [Self::AppId, Self::WmClass, Self::Executable, Self::BundleId];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AppId => "app_id",
+            Self::WmClass => "wm_class",
+            Self::Executable => "executable",
+            Self::BundleId => "bundle_id",
+        }
+    }
+
+    pub fn matcher(self, value: &str) -> AppMatch {
+        let value = Some(value.to_owned());
+        match self {
+            Self::AppId => AppMatch { app_id: value, ..AppMatch::default() },
+            Self::WmClass => AppMatch { wm_class: value, ..AppMatch::default() },
+            Self::Executable => AppMatch { executable: value, ..AppMatch::default() },
+            Self::BundleId => AppMatch { bundle_id: value, ..AppMatch::default() },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileLensKind {
+    App,
+    Window,
+    Workspace,
+    Portal,
+}
+
+impl ProfileLensKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Window => "window",
+            Self::Workspace => "workspace",
+            Self::Portal => "portal",
+        }
+    }
+}
+
+/// An App Lens saved in a privacy profile. `Portal` carries no `children` flag because the desktop
+/// portal streams only the single window the user picks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", try_from = "RawProfileLens")]
+pub enum ProfileLens {
+    App {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<LensAppField>,
+        value: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        children: bool,
+    },
+    Window {
+        id: WindowId,
+        #[serde(default, skip_serializing_if = "is_false")]
+        children: bool,
+    },
+    Workspace {
+        name: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        children: bool,
+    },
+    Portal,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawProfileLens {
+    App {
+        #[serde(default)]
+        field: Option<LensAppField>,
+        value: String,
+        #[serde(default)]
+        children: bool,
+    },
+    Window {
+        id: WindowId,
+        #[serde(default)]
+        children: bool,
+    },
+    Workspace {
+        name: String,
+        #[serde(default)]
+        children: bool,
+    },
+    Portal {},
+}
+
+impl TryFrom<RawProfileLens> for ProfileLens {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawProfileLens) -> Result<Self, Self::Error> {
+        let lens = match raw {
+            RawProfileLens::App { field, value, children } => Self::App { field, value, children },
+            RawProfileLens::Window { id, children } => Self::Window { id, children },
+            RawProfileLens::Workspace { name, children } => Self::Workspace { name, children },
+            RawProfileLens::Portal {} => Self::Portal,
+        };
+        lens.validate()?;
+        Ok(lens)
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl ProfileLens {
+    pub fn kind(&self) -> ProfileLensKind {
+        match self {
+            Self::App { .. } => ProfileLensKind::App,
+            Self::Window { .. } => ProfileLensKind::Window,
+            Self::Workspace { .. } => ProfileLensKind::Workspace,
+            Self::Portal => ProfileLensKind::Portal,
+        }
+    }
+
+    pub fn children(&self) -> bool {
+        match self {
+            Self::App { children, .. } | Self::Window { children, .. } | Self::Workspace { children, .. } => *children,
+            Self::Portal => false,
+        }
+    }
+
+    pub fn is_portal(&self) -> bool {
+        matches!(self, Self::Portal)
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        match self {
+            Self::App { value, .. } => {
+                if value.trim().is_empty() || value.contains(['\n', '\r', '\0']) {
+                    return Err(PolicyError::InvalidLens(
+                        "app lens target must be a non-empty single-line app identity",
+                    ));
+                }
+            }
+            Self::Workspace { name, .. } => {
+                if name.trim().is_empty() || name.contains(['\n', '\r', '\0']) {
+                    return Err(PolicyError::InvalidLens(
+                        "workspace lens target must be a non-empty single-line workspace name or index",
+                    ));
+                }
+            }
+            Self::Window { .. } | Self::Portal => {}
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(try_from = "RawPrivacyPolicy")]
 pub struct PrivacyPolicy {
@@ -1043,6 +1208,8 @@ pub struct PrivacyPolicy {
     pub secret_patterns: SecretPatterns,
     pub shields: AutoShieldConfig,
     pub input_gates: InputGateConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<ProfileLens>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1056,6 +1223,7 @@ struct RawPrivacyPolicy {
     secret_patterns: SecretPatterns,
     shields: AutoShieldConfig,
     input_gates: InputGateConfig,
+    lens: Option<ProfileLens>,
 }
 
 impl TryFrom<RawPrivacyPolicy> for PrivacyPolicy {
@@ -1071,6 +1239,7 @@ impl TryFrom<RawPrivacyPolicy> for PrivacyPolicy {
             secret_patterns: raw.secret_patterns,
             shields: raw.shields,
             input_gates: raw.input_gates,
+            lens: raw.lens,
         };
         policy.validate()?;
         Ok(policy)
@@ -1108,6 +1277,9 @@ impl DenyMatch<'_> {
 impl PrivacyPolicy {
     pub fn validate(&self) -> Result<(), PolicyError> {
         self.secret_patterns.validate()?;
+        if let Some(lens) = &self.lens {
+            lens.validate()?;
+        }
         let mut rule_ids = BTreeSet::new();
         for rule in &self.app_rules {
             rule.validate()?;
@@ -1210,6 +1382,7 @@ pub enum PolicyEdit {
     RemoveDeniedHotkey(Hotkey),
     SetAppPolicyMode(AppPolicyMode),
     SetMaskStyle(MaskStyle),
+    SetLens(Option<ProfileLens>),
     SetCurtain(bool),
     SwitchProfile(PrivacyProfile, Box<PrivacyPolicy>),
     RenameProfile(PrivacyProfile),
@@ -1223,6 +1396,7 @@ impl PolicyEdit {
         match self {
             Self::AddAppRule(rule) | Self::UpdateAppRule(rule) => rule.validate(),
             Self::AddRegion(region) | Self::UpdateRegion(region) => region.validate(),
+            Self::SetLens(Some(lens)) => lens.validate(),
             Self::SwitchProfile(_, policy) => policy.validate_profile_layer(),
             _ => Ok(()),
         }
@@ -1261,6 +1435,8 @@ impl PolicyEdit {
             Self::AddSecretPatterns(_) | Self::AddPreset(_) | Self::AddDeniedHotkey(_) | Self::EndReveal(_) => true,
             Self::SetAppPolicyMode(mode) => *mode == AppPolicyMode::Allowlist,
             Self::SetMaskStyle(style) => *style == MaskStyle::SolidBlack,
+            Self::SetLens(Some(_)) => origin == PolicyOrigin::Cli,
+            Self::SetLens(None) => false,
             Self::SwitchProfile(..) => origin == PolicyOrigin::Cli,
             Self::RenameProfile(_) | Self::SetSecretPatterns(_) => false,
             Self::UpdateAppRule(_)
@@ -1303,6 +1479,7 @@ impl PolicyEdit {
             Self::RemoveDeniedHotkey(hotkey) => PolicyLock::DeniedHotkey(hotkey.clone()),
             Self::SetAppPolicyMode(AppPolicyMode::Denylist) => PolicyLock::AppPolicyMode,
             Self::SetMaskStyle(MaskStyle::OpaqueLabeled) => PolicyLock::MaskStyle,
+            Self::SetLens(_) => PolicyLock::Lens,
             Self::SetCurtain(false) => PolicyLock::Curtain,
             Self::SwitchProfile(..) | Self::RenameProfile(_) => PolicyLock::Profile,
             Self::Reveal(reveal) => reveal.target().lock(),
@@ -1317,6 +1494,7 @@ pub enum PolicyLock {
     Curtain,
     AppPolicyMode,
     MaskStyle,
+    Lens,
     Shield(Shield),
     InputGate(InputGate),
     Preset(SensitiveAppPreset),
@@ -1332,6 +1510,7 @@ impl fmt::Display for PolicyLock {
             Self::Curtain => f.write_str("curtain"),
             Self::AppPolicyMode => f.write_str("app policy mode"),
             Self::MaskStyle => f.write_str("mask style"),
+            Self::Lens => f.write_str("app lens"),
             Self::Shield(shield) => write!(f, "shield {}", shield.name()),
             Self::InputGate(gate) => write!(f, "input gate {}", gate.name()),
             Self::Preset(preset) => write!(f, "preset {}", preset.name()),
@@ -1368,6 +1547,8 @@ pub enum PolicyError {
     InvalidRect([f64; 4]),
     #[error("invalid hotkey `{hotkey}`: {reason}")]
     InvalidHotkey { hotkey: String, reason: &'static str },
+    #[error("invalid saved lens: {0}")]
+    InvalidLens(&'static str),
     #[error("{origin} edits cannot add entries with that scope")]
     ScopeMismatch { origin: PolicyOrigin },
     #[error("that mask is off or gone, so it hides nothing to reveal")]
@@ -1394,6 +1575,7 @@ pub enum PolicyRefusal {
 struct PolicyOverlay {
     app_policy_mode: Option<AppPolicyMode>,
     mask_style: Option<MaskStyle>,
+    lens: Option<Option<ProfileLens>>,
     secret_patterns: SecretPatterns,
     shields: BTreeMap<Shield, bool>,
     input_gates: BTreeMap<InputGate, bool>,
@@ -1412,6 +1594,9 @@ impl PolicyOverlay {
         }
         if let Some(style) = self.mask_style {
             policy.mask_style = style;
+        }
+        if let Some(lens) = &self.lens {
+            policy.lens = lens.clone();
         }
         policy.secret_patterns.extend(&self.secret_patterns);
         for (&shield, &on) in &self.shields {
@@ -1507,6 +1692,7 @@ impl PolicyOverlay {
             }
             PolicyEdit::SetAppPolicyMode(mode) => self.app_policy_mode = Some(mode),
             PolicyEdit::SetMaskStyle(style) => self.mask_style = Some(style),
+            PolicyEdit::SetLens(lens) => self.lens = Some(lens),
             PolicyEdit::SetCurtain(_)
             | PolicyEdit::SwitchProfile(..)
             | PolicyEdit::RenameProfile(_)
@@ -1526,13 +1712,16 @@ impl PolicyOverlay {
         let removed_regions = std::mem::take(&mut self.removed_regions);
         self.regions.retain(|region| !removed_regions.contains(&region.id));
         self.removed_app_rules.clear();
+        self.lens = None;
     }
 
     fn locks(&self) -> impl Iterator<Item = PolicyLock> + '_ {
         let mode = self.app_policy_mode.map(|_| PolicyLock::AppPolicyMode);
         let style = self.mask_style.map(|_| PolicyLock::MaskStyle);
+        let lens = self.lens.as_ref().map(|_| PolicyLock::Lens);
         mode.into_iter()
             .chain(style)
+            .chain(lens)
             .chain(self.shields.keys().map(|&shield| PolicyLock::Shield(shield)))
             .chain(self.input_gates.keys().map(|&gate| PolicyLock::InputGate(gate)))
             .chain(self.presets.keys().map(|&preset| PolicyLock::Preset(preset)))
@@ -1714,6 +1903,10 @@ impl Layers {
                 profile.mask_style = style;
                 session.mask_style = None;
             }
+            PolicyEdit::SetLens(lens) => {
+                profile.lens = lens;
+                session.lens = None;
+            }
             PolicyEdit::SetCurtain(_)
             | PolicyEdit::SwitchProfile(..)
             | PolicyEdit::RenameProfile(_)
@@ -1754,6 +1947,19 @@ impl PrivacyPolicyState {
 
     pub fn active_profile(&self) -> PrivacyProfile {
         self.layers.active_profile.clone()
+    }
+
+    /// Where the effective `policy().lens` came from, if it came from a CLI flag or saved profile.
+    pub fn lens_source(&self) -> Option<LensSource> {
+        if self.layers.cli.lens.as_ref().is_some_and(Option::is_some) {
+            Some(LensSource::Flag)
+        } else if self.layers.session.lens.is_some() {
+            None
+        } else if self.layers.profile.lens.is_some() {
+            Some(LensSource::Profile)
+        } else {
+            None
+        }
     }
 
     pub fn curtain_active(&self) -> bool {

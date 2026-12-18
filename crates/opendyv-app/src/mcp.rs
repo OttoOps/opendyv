@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use opendyv_auth::{AuthSource, Credentials, resolve_credentials};
 use opendyv_platform::{
-    AppMatch, AppPolicyMode, AppRule, InputGate, Lens, PolicyEdit, PrivacyPolicyState, RegionKind, RegionMask,
-    RuleMode, RuleScope, Shield,
+    AppMatch, AppPolicyMode, AppRule, InputGate, Lens, LensSource, PolicyEdit, PrivacyPolicyState, RegionKind,
+    RegionMask, RuleMode, RuleScope, Shield,
 };
 use opendyv_protocol::{ClientEvent, CloseReason, CommandKind, MAX_EVENT_BYTES, SafetyOutcome};
 use semver::Version;
@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions};
+use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions, resolve_lens_choice};
 use crate::privacy_args::{AppField, LensChoice, parse_app, parse_hotkey, parse_rect, parse_region, parse_title};
 use crate::runner::{
     ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, SessionPrivacy, ShutdownReason,
@@ -548,6 +548,7 @@ fn privacy_status_from_state(
         .any(|region| region.enabled && region.kind == RegionKind::Spotlight && region.scope.is_active(now));
     let has_denied_hotkeys = !policy.input_gates.denied_hotkeys.is_empty();
     let has_cli_locks = !state.locks().is_empty() || lens_choice.is_some();
+    let effective_lens = resolve_lens_choice(lens_choice, None, policy);
     let app_policy_mode = match policy.app_policy_mode {
         AppPolicyMode::Denylist => "denylist",
         AppPolicyMode::Allowlist => "allowlist",
@@ -556,11 +557,15 @@ fn privacy_status_from_state(
         Some(lens) if lens.is_paused() => "paused",
         Some(lens) if lens.is_unanchored() => "watch_only",
         Some(_) => "active",
-        None => match lens_choice {
-            Some(choice) if choice.is_portal() => "watch_only",
+        None => match effective_lens.as_ref() {
+            Some(resolved) if resolved.choice.is_portal() => "watch_only",
             Some(_) => "configured",
             None => "none",
         },
+    };
+    let lens_source = match live_lens {
+        Some(lens) => lens.source().map(LensSource::name),
+        None => effective_lens.as_ref().and_then(|resolved| resolved.source).map(LensSource::name),
     };
     json!({
         "policy_valid": true,
@@ -575,6 +580,7 @@ fn privacy_status_from_state(
         "has_denied_hotkeys": has_denied_hotkeys,
         "has_cli_locks": has_cli_locks,
         "lens": lens,
+        "lens_source": lens_source,
         "shields": {
             "mask_self": policy.shields.mask_self,
             "mask_notifications": policy.shields.mask_notifications,
@@ -1944,6 +1950,109 @@ mod tests {
                     .unwrap()
                     .contains("only add session-scoped restrictions")
             );
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_privacy_status_and_doctor_report_profile_and_flag_lens_sources_without_leaking_targets() {
+        use std::collections::BTreeMap;
+
+        use opendyv_platform::{PrivacyPolicy, PrivacyProfile, ProfileLens};
+
+        use crate::preferences::Preferences;
+
+        let saved_prefs = |lens: ProfileLens| Preferences {
+            active_profile: PrivacyProfile::Default,
+            profiles: BTreeMap::from([(
+                PrivacyProfile::Default,
+                PrivacyPolicy { lens: Some(lens), ..PrivacyPolicy::default() },
+            )]),
+        };
+
+        // 1. Saved profile app lens: configured, from profile, not CLI-locked, target omitted.
+        let mut opts = options(&[]);
+        opts.privacy.preferences = Some(saved_prefs(ProfileLens::App {
+            field: None,
+            value: "org.example.SecretMcpApp".into(),
+            children: true,
+        }));
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(opts, BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            send(&mut writer, json!({"id":2,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let raw = lines.next_line().await.unwrap().unwrap();
+            assert!(!raw.contains("SecretMcpApp"), "{raw}");
+            let msg: Value = serde_json::from_str(&raw).unwrap();
+            let data = &msg["result"]["structuredContent"];
+            assert_eq!(data["lens"], "configured");
+            assert_eq!(data["lens_source"], "profile");
+            assert_eq!(data["has_cli_locks"], false);
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+
+        // 2. Saved profile portal lens: watch_only, from profile, not CLI-locked.
+        let mut opts = options(&[]);
+        opts.privacy.preferences = Some(saved_prefs(ProfileLens::Portal));
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(opts, BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            send(&mut writer, json!({"id":2,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let msg = read(&mut lines).await;
+            let data = &msg["result"]["structuredContent"];
+            assert_eq!(data["lens"], "watch_only");
+            assert_eq!(data["lens_source"], "profile");
+            assert_eq!(data["has_cli_locks"], false);
+            drop(writer);
+        };
+        let (server, ()) = tokio::join!(run, client);
+        server.unwrap();
+
+        // 3. CLI flag overrides saved profile lens: reports flag source, CLI-locked, target omitted.
+        let mut opts = options(&["--workspace-lens", "SecretMcpWorkspace"]);
+        opts.privacy.preferences = Some(saved_prefs(ProfileLens::Portal));
+        let (mut writer, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(opts, BufReader::new(input), output, |_, _, _, _| async { panic!("unexpected session") });
+        let client = async {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            )
+            .await;
+            read(&mut lines).await;
+            send(&mut writer, json!({"method":"notifications/initialized"})).await;
+            send(&mut writer, json!({"id":2,"method":"tools/call","params":{"name":"opendyv_privacy_status"}})).await;
+            let raw = lines.next_line().await.unwrap().unwrap();
+            assert!(!raw.contains("SecretMcpWorkspace"), "{raw}");
+            let msg: Value = serde_json::from_str(&raw).unwrap();
+            let data = &msg["result"]["structuredContent"];
+            assert_eq!(data["lens"], "configured");
+            assert_eq!(data["lens_source"], "flag");
+            assert_eq!(data["has_cli_locks"], true);
             drop(writer);
         };
         let (server, ()) = tokio::join!(run, client);

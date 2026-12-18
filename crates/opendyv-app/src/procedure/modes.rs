@@ -347,7 +347,7 @@ impl Session {
         consent: impl Future<Output = bool>,
         open: impl FnOnce(Arc<OverlayState>, bool, PrivacyOptions) -> F,
     ) -> Result<()> {
-        SessionPrivacy::validate_options(&self.privacy)?;
+        SessionPrivacy::validate_procedure_options(&self.privacy)?;
         self.procedure.review()?;
         if self.ui_port.is_some() && !matches!(self.mode, Mode::DryRun) {
             ensure!(

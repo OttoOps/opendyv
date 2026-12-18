@@ -22,7 +22,7 @@ use opendyv_platform::{
 };
 use serde::Serialize;
 
-use crate::preferences::{Preferences, PreferencesError, ProfileEditError, preferences_path};
+use crate::preferences::{LensDiagnostic, Preferences, PreferencesError, ProfileEditError, preferences_path};
 use crate::privacy_args::{AppField, AppMatcher, ParseProfile, parse_app, parse_title};
 use crate::runner::privacy_counts;
 
@@ -230,6 +230,7 @@ struct StatusReport {
     input_gates: InputGateConfig,
     window_tracking: WindowTrackingProbe,
     app_lens: AppLensCapability,
+    saved_lens: Option<LensDiagnostic>,
     at_spi: Availability,
     lock_monitor: Availability,
 }
@@ -423,6 +424,7 @@ fn build_status(
         input_gates: policy.input_gates.clone(),
         window_tracking,
         app_lens: AppLensCapability { desktop: desktop_lens, portal_window },
+        saved_lens: policy.lens.as_ref().map(LensDiagnostic::from_profile),
         at_spi: Availability { available: at_spi_available },
         lock_monitor: Availability { available: lock_monitor_available },
     })
@@ -1161,6 +1163,15 @@ fn format_status_human(report: &StatusReport) -> String {
         (false, false) => "unavailable, since no window positions are readable",
     };
     let _ = writeln!(out, "  App Lens       : {lens}");
+    let saved_lens = match report.saved_lens {
+        Some(lens) => match lens.kind {
+            opendyv_platform::ProfileLensKind::Portal => "portal, watch-only (from profile)".to_owned(),
+            _ if lens.children => format!("{} with children (from profile)", lens.kind.name()),
+            _ => format!("{} (from profile)", lens.kind.name()),
+        },
+        None => "none".to_owned(),
+    };
+    let _ = writeln!(out, "  Saved lens     : {saved_lens}");
     let _ = writeln!(out, "  AT-SPI2        : {}", if report.at_spi.available { "available" } else { "unavailable" });
     let _ =
         writeln!(out, "  Lock monitor   : {}", if report.lock_monitor.available { "available" } else { "unavailable" });
@@ -1951,14 +1962,26 @@ mod tests {
             scope: RuleScope::Persistent,
         });
         policy.secret_patterns = serde_json::from_str(r#"[{"literal":"SYNTHETIC_TOKEN_XYZ"}]"#).unwrap();
+        policy.lens = Some(opendyv_platform::ProfileLens::App {
+            field: None,
+            value: "org.example.SecretLensApp".into(),
+            children: true,
+        });
         prefs.profiles.insert(PrivacyProfile::Default, policy);
         prefs.save(&path).unwrap();
 
         let report = build_status(&path, None, unavailable_probe(), false, false, false).unwrap();
         let rendered = format!("{}\n{}", format_status_human(&report), serde_json::to_string(&report).unwrap());
-        for forbidden in ["SuperSecretVault", "SecretVault", "Payroll", "PrivateChatZone", "SYNTHETIC_TOKEN_XYZ"] {
+        for forbidden in
+            ["SuperSecretVault", "SecretVault", "Payroll", "PrivateChatZone", "SYNTHETIC_TOKEN_XYZ", "SecretLensApp"]
+        {
             assert!(!rendered.contains(forbidden), "status leaked {forbidden}: {rendered}");
         }
+        assert!(rendered.contains("Saved lens     : app with children (from profile)\n"), "{rendered}");
+        assert_eq!(
+            report.saved_lens.map(|l| (l.kind, l.children)),
+            Some((opendyv_platform::ProfileLensKind::App, true))
+        );
         assert_eq!(report.counts.app_rules, 1);
         assert_eq!(report.counts.deny_app_rules, 1);
         assert_eq!(report.counts.regions, 1);
