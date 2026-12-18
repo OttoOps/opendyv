@@ -394,6 +394,7 @@ pub(crate) fn resolve_top_level_target(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::collections::BTreeMap;
     use std::time::Instant;
 
