@@ -23,7 +23,7 @@ pub use audio::{
 };
 pub use http::CACHE_EXPIRES_AT;
 pub use peer::{MockPeer, PeerAction, PeerObservation};
-pub use video::{MAX_VIDEO_ERRORS, VideoObservation};
+pub use video::{DecodedVideoFrame, MAX_VIDEO_ERRORS, VideoFrameInspector, VideoObservation};
 
 pub const TBO_PRIMARY_PATH: &str = "/backend-api/tbo/primary";
 pub const USAGE_PATH: &str = "/backend-api/wham/usage";

@@ -126,6 +126,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
     crate::picker::verify_sway(supervisor, context, &mut input)?;
     crate::gui::verify(supervisor, context, capture_screen, close_gui)?;
     verify_interrupts(supervisor, context, &runtime, &input)?;
+    verify_privacy_denied_window(supervisor, context, &runtime, &mut input)?;
     let (mut log, barrier_sock) = start_target(supervisor, context, false)?;
     let capture = supervisor.dir().join("capture-wayland.ppm");
     let comparison =
@@ -250,6 +251,38 @@ fn verify_interrupts(
     })?;
     supervisor.remove_env("LIBEI_SOCKET");
     Ok(())
+}
+
+fn verify_privacy_denied_window(
+    supervisor: &mut Supervisor,
+    context: &Context,
+    runtime: &Path,
+    input: &mut InputWorker,
+) -> Result<()> {
+    let socket = "opendyv-lab-eis-privacy.sock";
+    let bridge = input.start_bridge(runtime.join(socket))?;
+    supervisor.set_env("LIBEI_SOCKET", socket);
+    let baseline = supervisor.wait_for(context.timeout, "initial PipeWire video snapshot", video_nodes)?;
+    let mut sessions = 0;
+    let result = crate::e2e::privacy::verify_denied_window(
+        supervisor,
+        context,
+        DisplayServer::Wayland,
+        Some(input),
+        capture_screen,
+        |sup| bridge.drain_input(sup, context.timeout),
+        |sup, until| {
+            let remaining = || until.saturating_duration_since(Instant::now());
+            let (_, traces) = bridge.sync_snapshot(sup, remaining())?;
+            sup.wait_for(remaining(), "the CLI's PipeWire video nodes to disappear", |sup, end| {
+                Ok(video_nodes(sup, end)?.filter(|nodes| nodes.is_subset(&baseline)))
+            })?;
+            sessions += 1;
+            verify_eis_lifecycle_traces(&traces, sessions)
+        },
+    );
+    supervisor.remove_env("LIBEI_SOCKET");
+    result
 }
 
 fn video_nodes(supervisor: &mut Supervisor, until: Instant) -> Result<Option<HashSet<u64>>> {

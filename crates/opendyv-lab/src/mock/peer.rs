@@ -104,7 +104,7 @@ pub struct PeerObservation {
 }
 
 struct PeerShared {
-    check_frame: Option<video::FrameCheck>,
+    check_frame: Option<video::VideoFrameInspector>,
     open_script: Vec<PeerAction>,
     replies: Mutex<VecDeque<Vec<PeerAction>>>,
     observed: watch::Sender<PeerObservation>,
@@ -278,8 +278,14 @@ impl PeerConnectionEventHandler for MockPeerEvents {
             };
             match track.kind().await {
                 RtpCodecKind::Video => {
-                    video::watch_track(track, self.connection, shared.observed.clone(), active, shared.check_frame)
-                        .await;
+                    video::watch_track(
+                        track,
+                        self.connection,
+                        shared.observed.clone(),
+                        active,
+                        shared.check_frame.clone(),
+                    )
+                    .await;
                 }
                 RtpCodecKind::Audio => {
                     audio::watch_track(track, self.connection, shared.observed.clone(), active).await;
@@ -311,7 +317,13 @@ impl MockPeer {
     }
 
     pub fn checking_frames(check: fn(&crate::fiducial::Frame) -> anyhow::Result<()>) -> Self {
-        Self::build(vec![PeerAction::SessionCreated], Some(check))
+        Self::inspecting_frames(Arc::new(move |frame| check(frame.rgb)))
+    }
+
+    /// A peer that runs `inspector` on every decoded H.264 video frame (including YUV planes and
+    /// IDR metadata) through track drain. Any `Err` increments `VideoObservation::error_count`.
+    pub fn inspecting_frames(inspector: video::VideoFrameInspector) -> Self {
+        Self::build(vec![PeerAction::SessionCreated], Some(inspector))
     }
 
     /// A peer that runs `open_script` in place of the plain `session.created` when the data channel opens.
@@ -319,7 +331,7 @@ impl MockPeer {
         Self::build(open_script, None)
     }
 
-    fn build(open_script: Vec<PeerAction>, check_frame: Option<video::FrameCheck>) -> Self {
+    fn build(open_script: Vec<PeerAction>, check_frame: Option<video::VideoFrameInspector>) -> Self {
         Self {
             shared: Arc::new(PeerShared {
                 check_frame,
