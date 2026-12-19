@@ -15,6 +15,8 @@ use crate::privacy::{
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 mod probe;
+#[cfg(kani)]
+mod proofs;
 #[cfg(target_os = "linux")]
 mod sway;
 #[cfg(any(target_os = "windows", test))]
