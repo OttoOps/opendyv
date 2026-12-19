@@ -91,4 +91,7 @@ mounts() {
 }
 mounts "$tmp/cache/cargo"
 OPENDYV_LAB_CARGO_HOME="$RUNNER_TEMP/lab-cargo" mounts "$RUNNER_TEMP/lab-cargo"
+OPENDYV_LAB_IMAGE_ID=sha256:remote OPENDYV_LAB_CACHE="$tmp/cache" lab/container kani 2> /dev/null
+grep -qx -- "$tmp/cache/target-kani:/cache/target" run
+[[ $(tail -n 1 run) == lab/kani ]]
 echo 'Linux CI image tests passed'

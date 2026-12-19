@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      kani: ${{ steps.diff.outputs.kani }}
       platforms: ${{ steps.platforms.outputs.platforms }}
     steps:
       - uses: actions/checkout@v7
@@ -47,9 +48,15 @@ jobs:
           fi
           files=$(git diff --name-only --no-renames "$BASE" HEAD)
           code=false
+          kani=false
           while IFS= read -r path; do
             case "$path" in
-              .github/workflows/ci.yml|.github/scripts/*.py) code=true ;;
+              .github/workflows/ci.yml|lab/kani|lab/container|Cargo.toml|Cargo.lock|crates/opendyv-platform/Cargo.toml|\
+              crates/opendyv-platform/src/window_tracking.rs|crates/opendyv-platform/src/window_tracking/proofs.rs)
+                code=true
+                kani=true
+                ;;
+              .github/scripts/*.py) code=true ;;
               docs/*|assets/*|.github/*|LICENSE|NOTICE|.coderabbit.yaml|.gitignore|.gitattributes|release-plz.toml) ;;
               */*) code=true ;;
               *.md) ;;
@@ -59,6 +66,7 @@ jobs:
           printf '%s\n' "$files"
           echo "code=$code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "kani=$kani" >> "$GITHUB_OUTPUT"
       - name: Does the change need macOS
         id: platforms
         env:
@@ -151,6 +159,13 @@ jobs:
 
       - name: Run workspace tests
         run: ${{ matrix.cargo || 'cargo' }} test --workspace --locked
+
+      - name: Prove window geometry with Kani
+        if: >-
+          runner.os == 'Linux' &&
+          (needs.changes.outputs.kani == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        timeout-minutes: 10
+        run: lab/container kani
 
       - name: Stream the disposable Windows desktop to the local mock peer
         if: runner.os == 'Windows'
