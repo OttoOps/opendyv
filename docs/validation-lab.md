@@ -103,9 +103,9 @@ check the `kani::cover!` conditions in
 
 The Linux platform check runs these proofs for pull requests and merge
 groups changing the geometry, its proofs, the platform or workspace
-manifest, the lockfile, `lab/kani`, `lab/container` or the CI workflow.
-Pure release bumps skip them. Scheduled and manual CI runs also check
-them. See [ADR-0017](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0017-kani-window-geometry.md)
+manifest, the lockfile, `lab/kani`, `lab/container`, the inputs of the
+Linux build image or the CI workflow. Pure release bumps skip them.
+Scheduled and manual CI runs also check them. See [ADR-0017](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0017-kani-window-geometry.md)
 for costs and limits.
 
 ## Continuous integration
