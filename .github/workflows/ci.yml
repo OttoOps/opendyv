@@ -51,7 +51,8 @@ jobs:
           kani=false
           while IFS= read -r path; do
             case "$path" in
-              .github/workflows/ci.yml|lab/kani|lab/container|Cargo.toml|Cargo.lock|crates/opendyv-platform/Cargo.toml|\
+              .github/workflows/ci.yml|lab/kani|lab/container|lab/Containerfile|lab/install-deps.sh|\
+              .cargo-lane/golden-setup.sh|Cargo.toml|Cargo.lock|crates/opendyv-platform/Cargo.toml|\
               crates/opendyv-platform/src/window_tracking.rs|crates/opendyv-platform/src/window_tracking/proofs.rs)
                 code=true
                 kani=true
