@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: lab/container x11|wayland|gnome|ghost|fork [opendyv-lab-smoke options]" >&2
-  echo "       lab/container build [gnome]|shell" >&2
+  echo "       lab/container build [gnome]|shell|kani" >&2
   echo "       lab/container cargo [args...]" >&2
   exit 2
 }
@@ -14,6 +14,7 @@ case "$1" in
   x11|wayland|ghost|fork) command=(lab/smoke "$@") ;;
   gnome) command=(lab/smoke "$@"); flavor=gnome ;;
   shell) command=(bash) ;;
+  kani) command=(lab/kani) ;;
   cargo) command=("$@") ;;
   build) command=(); [ "${2:-}" = gnome ] && flavor=gnome ;;
   *) usage ;;
@@ -34,6 +35,7 @@ else
   image=${OPENDYV_LAB_IMAGE:-opendyv-lab:local}
   image_id=${OPENDYV_LAB_IMAGE_ID:-}
   target=$cache/target
+  if [ "$1" = kani ]; then target=$cache/target-kani; fi
 fi
 
 uid=$(id -u)

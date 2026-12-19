@@ -229,6 +229,10 @@ python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'  # CI script a
 
 `cargo fmt --all` applies the formatting rather than just reporting it.
 
+When changing `WindowRect` geometry or its proofs, run `lab/container kani`
+on x86-64 Linux. With the native build dependencies installed, `lab/kani`
+runs the same [window geometry proofs](../docs/validation-lab.md#window-geometry-proofs).
+
 The offline gate tests require Bash 4+, jq, Python 3.8+ and `cmark-gfm`
 0.29.0.gfm.13, the version Ubuntu 26.04 ships. Ubuntu 24.04 ships an older
 parser that treats some HTML comments as visible text.

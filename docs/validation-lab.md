@@ -76,6 +76,38 @@ lab/smoke gnome
 Cargo's JSON output, so a configured build target selects the matching
 binaries.
 
+## Window geometry proofs
+
+Run `lab/container kani` from the repository root on x86-64 Linux. It uses
+the Linux build image without starting a desktop. To run directly on a
+Linux host with the workspace build dependencies, rustup, curl, GNU
+coreutils and flock, use `lab/kani`.
+
+The first run downloads Kani 0.68.0 with CBMC 6.11.0, checks the release
+archive against its pinned SHA-256 and installs Rust nightly 2026-08-21
+in a private directory.
+The container keeps these tools and build files in `target-kani` under
+the lab cache. The native command uses `geometry-kani` under
+`CARGO_TARGET_DIR` (default `target`). Remove that proof directory for a
+fresh installation. Normal Cargo builds and tests exclude the proof
+module and use the usual toolchain.
+
+The two loop-free proofs call the production `WindowRect` methods for
+every combination of `i32` origins, `u32` sizes and, for membership,
+`i32` points. They check that right and bottom edges are exclusive and
+that clipping returns exactly the shared rectangle, or `None` if there
+is no shared pixel. Each proof must pass and reach its three boundary
+cases. A failed assertion names its harness. For a missing boundary,
+check the `kani::cover!` conditions in
+[`proofs.rs`](https://github.com/OttoOps/opendyv/blob/main/crates/opendyv-platform/src/window_tracking/proofs.rs).
+
+The Linux platform check runs these proofs for pull requests and merge
+groups changing the geometry, its proofs, the platform or workspace
+manifest, the lockfile, `lab/kani`, `lab/container` or the CI workflow.
+Pure release bumps skip them. Scheduled and manual CI runs also check
+them. See [ADR-0017](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0017-kani-window-geometry.md)
+for costs and limits.
+
 ## Continuous integration
 
 Both the Linux platform check and lab smoke run on standard `ubuntu-latest`
