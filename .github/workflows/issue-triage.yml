@@ -1,0 +1,30 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  triage:
+    if: ${{ !contains(github.event.issue.labels.*.name, 'needs-triage') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Add needs-triage if the issue still has no status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        shell: bash
+        run: |
+          issue="repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER"
+          needs_triage=$(gh api "$issue" | jq -r '
+            .state == "open" and
+            (any(.labels[].name; IN("needs-triage", "ready", "claimed", "needs-info", "blocked", "blocked: external")) | not)
+          ')
+          if [[ "$needs_triage" == true ]]; then
+            gh api --method POST "$issue/labels" -f 'labels[]=needs-triage' --silent
+          fi
