@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+version=0.68.0
+target=x86_64-unknown-linux-gnu
+nightly=nightly-2026-08-21-$target
+sha256=32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+[[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Run lab/kani on x86-64 Linux' >&2; exit 1; }
+
+work=$(realpath -m "${CARGO_TARGET_DIR:-target}/geometry-kani/$version")
+mkdir -p "$work"
+exec 9>"$work/lock"
+flock 9
+export CARGO_TARGET_DIR="$work/build" KANI_HOME="$work/tools"
+cargo metadata --locked --format-version 1 --filter-platform "$target" >/dev/null
+if [[ ! -f "$work/ready" ]]; then
+  cargo install --locked --root "$KANI_HOME" --version "=$version" kani-verifier
+  curl -fsSL --retry 3 -o "$work/bundle" \
+    "https://github.com/model-checking/kani/releases/download/kani-$version/kani-$version-$target.tar.gz"
+  echo "$sha256  $work/bundle" | sha256sum --check
+  RUSTUP_HOME="$work/rustup" rustup toolchain install "$nightly" --profile minimal --no-self-update
+  "$KANI_HOME/bin/cargo-kani" setup --use-local-bundle "$work/bundle" --use-local-toolchain "$work/rustup/toolchains/$nightly"
+  rm "$work/bundle"
+  touch "$work/ready"
+fi
+
+export RUSTUP_HOME="$work/rustup"
+"$KANI_HOME/bin/cargo-kani" --lib -p opendyv-platform --output-format terse --default-unwind 1 --exact \
+  --harness window_tracking::proofs::contains_half_open \
+  --harness window_tracking::proofs::intersection_is_exact | tee "$work/result"
+if [[ $(grep -Fc ' ** 3 of 3 cover properties satisfied' "$work/result") != 2 ]]; then
+  echo 'Expected both window geometry proofs to reach all three boundary cases each' >&2
+  exit 1
+fi
