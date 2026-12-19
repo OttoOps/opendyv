@@ -27,9 +27,11 @@ verifier, nightly and build output outside the stable build cache.
 
 ## Consequences
 
-With the workspace crates cached and four build jobs, the first run
-including setup took 86 seconds natively and 115 seconds in the local
-Linux image. Three warm native runs took 16 to 20 seconds.
+In the local Linux image with downloaded crates cached and four CPUs,
+the first run took 107 seconds: 11 seconds of setup, 80 seconds building
+with Kani's compiler and 15 seconds of proofs. With 16 CPUs it took 77
+seconds. Three warm runs took 15 to 16 seconds, almost all of it in the
+intersection proof.
 
 The proofs rejected both edge regressions described above in a temporary
 copy. A separate check of the numeric area against a widened product
