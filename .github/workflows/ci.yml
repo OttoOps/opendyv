@@ -164,7 +164,8 @@ jobs:
       - name: Prove window geometry with Kani
         if: >-
           runner.os == 'Linux' &&
-          (needs.changes.outputs.kani == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          (needs.changes.outputs.kani == 'true' || github.event_name == 'push' ||
+          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         timeout-minutes: 10
         run: lab/container kani
 

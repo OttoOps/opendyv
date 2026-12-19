@@ -21,8 +21,10 @@ subtracting the distance between the origins from the earlier length,
 then limiting what remains to the later length.
 
 Run the pinned verifier in the existing Linux platform check on relevant
-pull requests and merge groups, plus scheduled and manual runs. Reuse
-the Linux image from [ADR-0001](0001-linux-ci-image.md) and keep the
+pull requests and merge groups, on every push to `main`, and on
+scheduled and manual runs. A pull request can merge without being up to
+date with `main`, so the push run checks the combined code. Reuse the
+Linux image from [ADR-0001](0001-linux-ci-image.md) and keep the
 verifier, nightly and build output outside the stable build cache.
 
 ## Consequences
