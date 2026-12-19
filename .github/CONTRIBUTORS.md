@@ -8,6 +8,8 @@ Thank you to the people who build and maintain opendyv.
   and [vectorized frame resampling](https://github.com/OttoOps/opendyv/pull/145), cutting it by about 5x.
 - emptygpt [fixed intermittent Wayland input startup failures](https://github.com/OttoOps/opendyv/pull/262)
   by waiting for EIS input devices that arrive late.
+- kanalia7355 [made starting `pf` retry on ETXTBSY](https://github.com/OttoOps/opendyv/pull/321)
+  to fix a flaky perfuncted test, and added `SpawnPreflight` safety rechecks and a regression test.
 
 ## Keeping this list current
 
