@@ -8,6 +8,9 @@ description.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dependencies]
 ab_glyph.workspace = true
 arc-swap.workspace = true
