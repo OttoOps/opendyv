@@ -139,10 +139,10 @@ model provider.
    consent prompts as other sessions when those portals handle capture
    and input. [Other input backends](#input-consent-on-wayland) can work
    without a portal prompt.
-9. Cancellation, timeout and stdin EOF follow the same shutdown path as
-   `/quit`. The runner interrupts the current command, releases held keys
-   and buttons, and stops capture and audio before the server exits or
-   accepts another task.
+9. Cancellation, timeout, idle finish and stdin EOF follow the same
+   shutdown path as `/quit`. The runner interrupts the current command,
+   releases held keys and buttons, and stops capture and audio before the
+   server exits or accepts another task.
 10. The client can replace the binary that runs the server.
     `opendyv_update` installs only the latest stable release, after the
     same checksum, provenance and version checks as `opendyv update`, and

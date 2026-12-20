@@ -91,6 +91,8 @@ pub struct RunOptions {
     pub outbound_audio_summary: bool,
     pub send_telemetry_reports: bool,
     pub ice_servers: Option<Vec<String>>,
+    /// Only `opendyv mcp` sets it: end a task as `idle` this long after its last activity.
+    pub idle_finish: Option<Duration>,
 }
 
 #[derive(Debug)]
