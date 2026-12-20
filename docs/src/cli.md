@@ -1051,6 +1051,9 @@ no positional argument. Audio defaults to off. Pass `--audio` to enable the micr
 playback, or `--no-audio` to keep them off. The flags conflict.
 `--dry-run` alone still shares your screen.
 
+Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
+only) to end a task once Skydive has gone quiet. Details follow the tool list.
+
 On Linux, register with `--ghost` to start a private desktop for each task.
 Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.
@@ -1099,12 +1102,28 @@ title). If the client doesn't support elicitation, opendyv denies the request.
 
 The session ends after opendyv sends the result for `task.finish`, on
 `stop`, `hangup`, session close or error, or when you cancel or reach the
-timeout. There's no idle timeout or separate STOP window. Send
+timeout. There's no separate STOP window. Send
 `notifications/cancelled` with the tool call's request ID to interrupt a
 task. Closing stdin stops the session and exits the server after cleanup.
 
+Skydive doesn't always send `task.finish`, so a task can sit quiet until
+`timeout_secs`. Start the server with `--idle-finish <SECS>` to end it
+sooner. The idle clock starts when the session connects. Skydive actions,
+command results, status labels and safety events restart it, and it pauses
+while a command runs. `wait` and `sleep` commands don't count as activity.
+When it runs out, the task ends with outcome `idle`. If you also set
+`timeout_secs`, whichever comes first ends the task. Without the flag there's
+no idle finish.
+
+`idle` means Skydive went quiet, not that the work is done. A download that
+you asked Skydive to open could still be running when the clock runs out. The
+result is not an error (`isError: false`), so check that the work really is
+done before you rely on it. Only `finished` means Skydive said the task is
+complete.
+
 The tool returns JSON in `structuredContent` and as text. The `outcome` is
-`finished`, `cancelled`, `denied`, `error` or `timeout`. A remote close
+`finished`, `idle`, `cancelled`, `denied`, `error` or `timeout`. Only `finished`
+and `idle` return `isError: false`. A remote close
 before completion counts as cancellation unless a safety check or
 confirmation denied the task. Check `last_label`, `safety_outcomes`,
 `close_reason` and any `error` for details. `executed_commands` counts

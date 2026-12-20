@@ -358,6 +358,52 @@ fn stop(tx: &Stop, outcome: &'static str) {
     });
 }
 
+/// The idle clock of one task (`--idle-finish`). `Some(t)` counts from `t`; `None` while a command
+/// runs and before the session connects. `wait` and `sleep` neither restart nor pause it.
+type IdleClock = watch::Sender<Option<Instant>>;
+
+fn idle_activity(event: &SessionEvent, clock: &IdleClock) {
+    let now = Some(Instant::now());
+    let keeps_time = |kind: &CommandKind| matches!(kind, CommandKind::Wait | CommandKind::Sleep);
+    match event {
+        SessionEvent::Connected => {
+            clock.send_replace(now);
+        }
+        SessionEvent::Action { kind, .. } if !keeps_time(kind) => {
+            clock.send_replace(None);
+        }
+        SessionEvent::CommandResult { kind, .. } if !keeps_time(kind) => {
+            clock.send_replace(now);
+        }
+        SessionEvent::Status(_) | SessionEvent::Safety { .. } => {
+            // While a command runs the clock stays paused.
+            clock.send_modify(|last| {
+                if last.is_some() {
+                    *last = now;
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Resolves once the clock has run `limit` without activity.
+async fn idle_expired(clock: &mut watch::Receiver<Option<Instant>>, limit: Duration) {
+    loop {
+        let last = *clock.borrow_and_update();
+        let changed = match last {
+            Some(last) => tokio::select! {
+                _ = tokio::time::sleep_until(last + limit) => return,
+                changed = clock.changed() => changed,
+            },
+            None => clock.changed().await,
+        };
+        if changed.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 impl Summary {
     fn event(&mut self, event: SessionEvent, tx: &Stop) -> Option<String> {
         Some(match event {
@@ -439,6 +485,8 @@ impl Active {
         runner: impl FnOnce(RunOptions, SessionHooks, Shutdown, Output) -> F,
     ) -> Self {
         let (tx, mut rx) = watch::channel(None);
+        let (idle, mut idle_rx) = watch::channel(None);
+        let idle_limit = opts.idle_finish;
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
         let policy_slot = LauncherSlot::default();
@@ -447,6 +495,7 @@ impl Active {
             let summary = summary.clone();
             let tx = tx.clone();
             Arc::new(move |event| {
+                idle_activity(&event, &idle);
                 let mut summary = summary.lock().unwrap();
                 let message = summary.event(event, &tx);
                 if let (Some(token), Some(message)) = (&progress, message) {
@@ -473,12 +522,22 @@ impl Active {
         opts.initial_prompt = Some(args.prompt);
         let timeout = tx.clone();
         let shutdown = Box::pin(async move {
-            if let Some(deadline) = args.deadline {
-                if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
-                    stop(&timeout, "timeout");
+            let limit = async {
+                match args.deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
                 }
-            } else {
-                let _ = rx.changed().await;
+            };
+            let idle = async {
+                match idle_limit {
+                    Some(limit) => idle_expired(&mut idle_rx, limit).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = rx.changed() => {}
+                _ = limit => stop(&timeout, "timeout"),
+                _ = idle => stop(&timeout, "idle"),
             }
             ShutdownReason::ExplicitQuit
         });
@@ -492,13 +551,13 @@ impl Active {
                 summary.error = Some(err.to_string());
             }
             summary.outcome = match *finished.borrow() {
-                Some(outcome @ ("timeout" | "cancelled")) => outcome,
+                Some(outcome @ ("timeout" | "cancelled" | "idle")) => outcome,
                 _ if summary.error.is_some() => "error",
                 _ if summary.outcome == "denied" => "denied",
                 Some("closed") | None => "cancelled",
                 Some(outcome) => outcome,
             };
-            output.tool(&request_id, json!(*summary), summary.outcome != "finished");
+            output.tool(&request_id, json!(*summary), !matches!(summary.outcome, "finished" | "idle"));
         });
         Self { id, stop: tx, prompts, policy_slot, privacy, job }
     }
@@ -1280,6 +1339,135 @@ mod tests {
         for case in ["cancel", "eof", "timeout", "hold-cancel", "hold-eof"] {
             exercise(case).await;
         }
+    }
+
+    #[test]
+    fn idle_finish_is_opt_in_positive_and_only_for_mcp() {
+        assert_eq!(options(&[]).idle_finish, None);
+        assert_eq!(options(&["--idle-finish", "180"]).idle_finish, Some(Duration::from_secs(180)));
+        for bad in ["0", "-1", "1.5", "soon"] {
+            assert!(Cli::try_parse_from(["opendyv", "mcp", "--idle-finish", bad]).is_err(), "{bad}");
+        }
+        assert!(Cli::try_parse_from(["opendyv", "mcp", "--idle-finish"]).is_err());
+        for command in ["run", "gui"] {
+            assert!(Cli::try_parse_from(["opendyv", command, "--idle-finish", "5", "hello"]).is_err(), "{command}");
+            let (Commands::Run(args) | Commands::Gui(crate::GuiArgs { args, .. })) =
+                Cli::try_parse_from(["opendyv", command, "hello"]).unwrap().command
+            else {
+                panic!()
+            };
+            assert_eq!(RunOptions::from(args).idle_finish, None);
+        }
+    }
+
+    fn act(hooks: &SessionHooks, kind: CommandKind) {
+        (hooks.observe)(SessionEvent::Action { seq: 1, kind, non_default_click: false });
+    }
+
+    fn done(hooks: &SessionHooks, kind: CommandKind) {
+        let (seq, command_id, ok) = (1, "c".into(), true);
+        (hooks.observe)(SessionEvent::CommandResult { seq, command_id, kind, ok, error: None, output: None });
+    }
+
+    /// Lets time pass on the paused clock while the shutdown future is polled, as the runner does.
+    async fn quiet(shutdown: &mut Shutdown, secs: u64) {
+        tokio::select! {
+            _ = &mut *shutdown => panic!("the task ended {secs}s into a quiet spell"),
+            _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+        }
+    }
+
+    /// Runs one `skydive_task` with `timeout_secs` against a scripted session. Returns the tool
+    /// result and how long the task took on the paused clock.
+    async fn scripted_task<Fut: Future<Output = Result<()>> + 'static>(
+        flags: &[&str],
+        timeout_secs: u64,
+        script: impl Fn(SessionHooks, Shutdown) -> Fut,
+    ) -> (Value, Duration) {
+        let (mut client, input) = duplex(4096);
+        let (output, response) = duplex(4096);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve(options(flags), BufReader::new(input), output, |opts, hooks, shutdown, _| {
+            assert_eq!(opts.idle_finish, flags.get(1).map(|secs| Duration::from_secs(secs.parse().unwrap())));
+            script(hooks, shutdown)
+        });
+        let drive = async {
+            let init =
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}});
+            send(&mut client, init).await;
+            read(&mut lines).await;
+            send(&mut client, json!({"method":"notifications/initialized"})).await;
+            let args = json!({"prompt":"inspect","timeout_secs":timeout_secs});
+            let start = Instant::now();
+            send(
+                &mut client,
+                json!({"id":"task","method":"tools/call","params":{"name":"skydive_task","arguments":args}}),
+            )
+            .await;
+            let message = read(&mut lines).await;
+            assert_eq!(message["id"], "task");
+            let elapsed = start.elapsed();
+            drop(client);
+            (message["result"].clone(), elapsed)
+        };
+        let (result, task) = timeout(Duration::from_secs(300), async { tokio::join!(run, drive) }).await.unwrap();
+        result.unwrap();
+        task
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_goes_quiet_ends_idle_well_before_its_timeout() {
+        let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 60, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
+            quiet(&mut shutdown, 3).await;
+            // A status label restarts the clock, so the task ends at 3 + 5 seconds.
+            (hooks.observe)(SessionEvent::Status("still working".into()));
+            quiet(&mut shutdown, 3).await;
+            // `wait` is not activity: it must not push the end past 8 seconds.
+            act(&hooks, CommandKind::Wait);
+            done(&hooks, CommandKind::Wait);
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        let data = &result["structuredContent"];
+        assert_eq!(data["outcome"], "idle", "{result}");
+        assert_eq!(result["isError"], false);
+        assert_eq!(data["executed_commands"], 2);
+        assert_eq!(data["last_label"], "still working");
+        assert!(elapsed >= Duration::from_secs(8) && elapsed < Duration::from_secs(9), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_command_is_not_cut_by_the_idle_clock() {
+        let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 60, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Click);
+            quiet(&mut shutdown, 12).await;
+            done(&hooks, CommandKind::Click);
+            (hooks.observe)(SessionEvent::TaskFinished { seq: 2 });
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "finished", "{result}");
+        assert_eq!(result["isError"], false);
+        assert!(elapsed >= Duration::from_secs(12) && elapsed < Duration::from_secs(13), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timeout_still_wins_when_it_comes_before_the_idle_clock() {
+        let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 3, |hooks, shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "timeout", "{result}");
+        assert_eq!(result["isError"], true);
+        assert!(elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4), "{elapsed:?}");
     }
 
     struct StaticTracker(Vec<opendyv_platform::WindowInfo>);

@@ -221,6 +221,9 @@ struct McpArgs {
     audio: bool,
     #[arg(long, help = "Disable audio (the default)")]
     no_audio: bool,
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..),
+          help = "End a task as idle after this many quiet seconds; check the result (off by default)")]
+    idle_finish: Option<u32>,
     #[command(flatten)]
     privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
@@ -333,6 +336,7 @@ impl From<GuiArgs> for RunOptions {
 impl From<McpArgs> for RunOptions {
     fn from(args: McpArgs) -> Self {
         let mut options = args.session.options(None, !args.audio);
+        options.idle_finish = args.idle_finish.map(|secs| std::time::Duration::from_secs(secs.into()));
         options.privacy.cli = args.privacy.cli_privacy();
         options.privacy.lens = args.lens.choice();
         options
@@ -370,6 +374,7 @@ impl SessionFlags {
             outbound_audio_summary: self.outbound_audio_summary,
             send_telemetry_reports: self.telemetry_report,
             ice_servers: ice_server_override(self.ice_servers, self.no_ice_servers),
+            idle_finish: None,
         }
     }
 }
