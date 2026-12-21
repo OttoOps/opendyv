@@ -375,11 +375,11 @@ Follow this bot-only submission sequence for every agent-opened pull request:
 ## AI review
 
 Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
-workflow sets it on the head commit from the supported AI reviewers: pending
-until one of them has accepted the head commit, success once one has, and
-failure if any of them rejects it. A push resets it to pending. The workflow passes
-release pull requests from `ottoops-release-bot`, whose changes were reviewed
-before they merged. When the reviewer is unavailable, a maintainer adds the
+workflow evaluates the head commit on each push. The status stays pending
+until a supported reviewer accepts or rejects the commit. One pass suffices
+unless any reviewer rejects it. The workflow passes release pull requests
+from `ottoops-release-bot`, whose changes were reviewed before they merged.
+When the reviewer is unavailable, a maintainer adds the
 `ai-review-skip` label to pass the check, or, on a pull request from a fork,
 comments `/ai-review skip`.
 
@@ -401,11 +401,17 @@ with the other checks.
 
 The gate reads all four supported reviewers, `heydeer`, `coderabbit`, `codex`
 and `copilot`, on every run, so a review a maintainer requests later counts as
-soon as it lands. Any of them passing on the head commit passes `ai-review` as
-long as none of them rejected that commit. A rejection from any reviewer wins
-over a pass from another, and reviews of an older commit never count. When
-the gate cannot read a reviewer's verdict, it leaves the status pending until
-the next review event.
+soon as it lands. An approval from any of them passes the head commit unless
+a reviewer requests changes or reports a blocking finding or check failure.
+The latest approval, request for changes or dismissal on that commit replaces
+the same bot's previous decision. A dismissal clears it. A comment cannot
+clear a request for changes. Reviews of older commits never count. If review
+data is unavailable, the gate waits for the next event before granting a pass.
+
+For example, if only HeyDeer is configured and it runs out of credits, a
+CodeRabbit approval passes the head. A Copilot request for changes on that
+commit blocks it even if the pull request qualifies for the review-loop
+fallback. See [ADR 0019](../docs/adr/0019-ai-review-verdicts.md).
 
 The repository variable `AI_REVIEWER` names one reviewer or a comma-separated
 chain (for example `heydeer,coderabbit` or
@@ -453,22 +459,23 @@ this fallback.
   settings are in the HeyDeer app.
 - `coderabbit`: [CodeRabbit](https://www.coderabbit.ai/) automatic reviews
   are off in `.coderabbit.yaml`. Comment `@coderabbitai review` to request a
-  review of the latest commit. The status passes when CodeRabbit approves the
-  head commit and fails while it requests changes on it. Only
-  Major and Critical findings block: it requests changes for those and
+  review of the latest commit. A successful check alone cannot pass the gate.
+  CodeRabbit contributes a pass when it approves the head commit. A failed
+  `CodeRabbit` check or a request for changes blocks it. CodeRabbit
+  requests changes for Major and Critical findings and
   approves once its threads are resolved. Minor and Trivial findings are
   advisory. To have it review again from scratch, a member of the OttoOps
   organization comments `@coderabbitai full review`.
 - `codex`: [Codex code review](https://learn.chatgpt.com/docs/third-party/github)
   comments with P0 and P1 findings and keeps a summary comment that records
-  which commit it reviewed. The status passes once that review of the head
-  commit has finished with no unresolved findings, and fails while the summary
-  reports unresolved findings on the head commit. A Codex review that fails
-  or is cancelled leaves the status pending; comment `@codex review` to ask
-  again.
+  which commit it reviewed. The gate uses the most recently updated summary
+  for the head commit. A completed review passes when all findings are
+  resolved. Unresolved findings block the commit. A failed or cancelled
+  attempt supplies no verdict. Comment `@codex review` to ask again.
 - `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
-  posts its review as `copilot-pull-request-reviewer[bot]`. The status passes
-  once that review of the head commit is submitted.
+  posts its review as `copilot-pull-request-reviewer[bot]`. A submitted comment
+  review passes unless it reports a service limit or Copilot still requests
+  changes. Pending and dismissed reviews supply no pass.
 
 To switch automatic reviews, turn them on for the new reviewer
 (`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
