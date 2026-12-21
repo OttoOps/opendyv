@@ -638,6 +638,9 @@ mod tests {
 
     const TEST_SETTLE: Duration = Duration::from_millis(40);
 
+    /// For a limit that must not pass while a test runs, however late the scheduler runs it.
+    const MINUTE: Duration = Duration::from_secs(60);
+
     fn signals(tty: FakeTty) -> Arc<TtySignals> {
         TtySignals::new(Box::new(tty), TEST_SETTLE)
     }
@@ -651,6 +654,27 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A terminal that records when it changed, in microseconds since the returned instant.
+    fn timed(changes: &Arc<Mutex<Vec<(bool, usize)>>>) -> (FakeTty, Instant) {
+        let started = Instant::now();
+        let clock = Box::new(move || started.elapsed().as_micros() as usize);
+        (FakeTty { marker: clock, ..FakeTty::new(changes) }, started)
+    }
+
+    /// Waits for a `timed` terminal's signal keys to go off and come back on, `due` or later.
+    fn assert_restored(changes: &Arc<Mutex<Vec<(bool, usize)>>>, due: Duration, early: &str) {
+        let changes = wait_for(changes, 2);
+        let restored = matches!(changes[..], [(false, _), (true, at)] if at >= due.as_micros() as usize);
+        assert!(restored, "{early}: {changes:?}, due at {due:?}");
+    }
+
+    /// Makes the last time the signal keys went off and on `by` longer ago.
+    fn pass_time(tty: &TtySignals, by: Duration) {
+        let mut state = tty.state();
+        state.off_since = state.off_since.map(|since| since - by);
+        state.on_since = state.on_since.map(|since| since - by);
     }
 
     fn typed(line: &str, held: &[Key]) -> Typed {
@@ -751,12 +775,35 @@ mod tests {
     #[test]
     fn a_signal_chord_turns_the_signal_keys_off_until_it_settles() {
         let changes = Arc::default();
-        let tty = signals(FakeTty::new(&changes));
+        let (tty, started) = timed(&changes);
+        let tty = signals(tty);
         let suspension = tty.suspend_for(&ctrl_c()).unwrap().expect("Ctrl+C is the terminal's interrupt key");
-        assert_eq!(*changes.lock().unwrap(), [(false, 0)]);
+        assert!(matches!(changes.lock().unwrap()[..], [(false, _)]));
+        let settled = started.elapsed() + TEST_SETTLE;
         drop(suspension);
-        assert_eq!(changes.lock().unwrap().len(), 1, "the signal keys stay off while the chord settles");
-        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        assert_restored(&changes, settled, "the signal keys stay off while the chord settles");
+    }
+
+    #[test]
+    fn a_chord_sent_while_the_last_one_settles_starts_the_settle_over() {
+        let mut settle = TEST_SETTLE * 2;
+        loop {
+            let changes = Arc::default();
+            let (tty, started) = timed(&changes);
+            let tty = TtySignals::new(Box::new(tty), settle);
+            let first = tty.suspend_for(&ctrl_c()).unwrap().unwrap();
+            let first_ended = Instant::now();
+            drop(first);
+            thread::sleep(settle / 4);
+            let later = tty.suspend_for(&ctrl_c()).unwrap().unwrap();
+            let settled = started.elapsed() + settle;
+            drop(later);
+            if first_ended.elapsed() < settle {
+                assert_restored(&changes, settled, "the first chord's settle ended the later one's");
+                return;
+            }
+            settle *= 2;
+        }
     }
 
     #[test]
@@ -828,10 +875,9 @@ mod tests {
     #[test]
     fn a_held_signal_chord_keeps_the_signal_keys_off_for_the_longest_stretch_only() {
         let changes = Arc::default();
-        let rest = Duration::from_millis(600);
         let tty =
-            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, Duration::from_millis(100), rest);
-        let keys = SignalKeys::new(Some(tty));
+            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, Duration::from_millis(100), MINUTE);
+        let keys = SignalKeys::new(Some(Arc::clone(&tty)));
         let held = [Key::Control, Key::Unicode('c')];
         let during = keys.before(&parse_dsl_line("hold c").unwrap(), &[Key::Control], true).unwrap();
         keys.after(&held, true, during);
@@ -840,10 +886,10 @@ mod tests {
         assert!(keys.before(&ctrl_c, &[], true).is_err_and(|err| err.to_string().contains("can stop opendyv")));
         keys.after(&held, true, None);
         keys.released();
-        thread::sleep(rest);
+        pass_time(&tty, MINUTE);
         let during = keys.before(&ctrl_c, &[], true).unwrap();
         assert!(during.is_some());
-        keys.after(&[], true, during);
+        keys.after(&held, true, during);
         assert_eq!(wait_for(&changes, 4), [(false, 0), (true, 0), (false, 0), (true, 0)]);
     }
 
@@ -851,19 +897,23 @@ mod tests {
     fn steady_signal_chords_are_refused_once_the_signal_keys_were_off_for_the_longest_stretch() {
         let changes = Arc::default();
         let longest_off = Duration::from_millis(100);
-        let tty =
-            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, longest_off, Duration::from_secs(5));
+        let tty = TtySignals::with_limits(Box::new(FakeTty::new(&changes)), MINUTE, longest_off, MINUTE);
         let started = Instant::now();
+        drop(tty.suspend_for(&ctrl_c()).unwrap().unwrap());
+        let first_ended = Instant::now();
         let refused = loop {
+            thread::sleep(Duration::from_millis(10));
+            let asked = Instant::now();
             match tty.suspend_for(&ctrl_c()) {
                 Ok(suspension) => drop(suspension),
                 Err(_) => break started.elapsed(),
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "steady chords are never refused");
-            thread::sleep(Duration::from_millis(10));
+            assert!(asked < first_ended + longest_off, "steady chords are accepted past the longest stretch");
         };
         assert!(refused >= longest_off);
-        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        assert_eq!(*changes.lock().unwrap(), [(false, 0)], "the signal keys stay off between steady chords");
+        tty.resume_if_idle();
+        assert_eq!(*changes.lock().unwrap(), [(false, 0), (true, 0)]);
         assert!(tty.suspend_for(&ctrl_c()).is_err(), "the signal keys stay on for a while");
         assert!(tty.suspend_for(&Typed { bytes: vec![0x01], printable: true, ..Typed::default() }).unwrap().is_none());
     }
@@ -871,15 +921,17 @@ mod tests {
     #[test]
     fn time_on_shorter_than_the_rest_counts_toward_the_stretch() {
         let changes = Arc::default();
-        let rest = Duration::from_secs(1);
-        let tty =
-            TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, Duration::from_millis(400), rest);
+        let tty = TtySignals::with_limits(Box::new(FakeTty::new(&changes)), TEST_SETTLE, MINUTE, MINUTE);
         drop(tty.suspend_for(&ctrl_c()).unwrap().unwrap());
         assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        pass_time(&tty, MINUTE / 2);
         let second = tty.suspend_for(&ctrl_c()).unwrap().expect("the stretch has time left");
         assert!(second.holds());
-        assert_eq!(wait_for(&changes, 4), [(false, 0), (true, 0), (false, 0), (true, 0)]);
-        assert!(!second.holds(), "the limit counts from the first chord, not the second");
+        pass_time(&tty, MINUTE / 2);
+        assert!(tty.suspend_for(&ctrl_c()).is_err(), "the limit counts from the first chord, not the second");
+        tty.end_stretch(second.1).unwrap();
+        assert_eq!(*changes.lock().unwrap(), [(false, 0), (true, 0), (false, 0), (true, 0)]);
+        assert!(!second.holds());
         assert!(tty.suspend_for(&ctrl_c()).is_err());
         drop(second);
         thread::sleep(TEST_SETTLE * 2);
@@ -889,12 +941,13 @@ mod tests {
     #[test]
     fn signal_keys_that_fail_to_come_back_on_are_retried_at_the_limit() {
         let changes = Arc::default();
-        let failing = FakeTty { failing_restores: 4, ..FakeTty::new(&changes) };
-        let tty = TtySignals::with_limits(Box::new(failing), TEST_SETTLE, Duration::from_millis(500), REST);
+        let (tty, started) = timed(&changes);
+        let failing = FakeTty { failing_restores: 4, ..tty };
+        let longest_off = Duration::from_millis(500);
+        let tty = TtySignals::with_limits(Box::new(failing), TEST_SETTLE, longest_off, MINUTE);
+        let limit = started.elapsed() + longest_off;
         drop(tty.suspend_for(&ctrl_c()).unwrap().unwrap());
-        thread::sleep(TEST_SETTLE * 2);
-        assert_eq!(*changes.lock().unwrap(), [(false, 0)], "the settled restore failed");
-        assert_eq!(wait_for(&changes, 2), [(false, 0), (true, 0)]);
+        assert_restored(&changes, limit, "the settled restore failed");
         assert!(tty.suspend_for(&ctrl_c()).is_err());
     }
 
