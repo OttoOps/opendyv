@@ -49,7 +49,7 @@ fn ghost_lifecycle_leaves_the_runtime_free_to_poll_siblings() {
 
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
     runtime.block_on(async {
-        let started = yields(SessionGhost::start((480, 320), true)).await;
+        let started = yields(SessionGhost::start((480, 320), true, false)).await;
         if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
             assert!(started.is_err());
             return;
@@ -64,7 +64,7 @@ fn ghost_lifecycle_leaves_the_runtime_free_to_poll_siblings() {
         yields(ghost.stop()).await.unwrap();
         assert!(dir.path().join("started").exists());
 
-        let mut ghost = SessionGhost::start((480, 320), true).await.unwrap();
+        let mut ghost = SessionGhost::start((480, 320), true, false).await.unwrap();
         let runtime = ghost.target().wayland_socket().parent().unwrap().to_owned();
         let (launch, release) = queued(ghost.launch(args("cancelled"))).await;
         drop(launch);

@@ -166,6 +166,11 @@ pending activation. The `platform.input_backend` values are `enigo`,
 `linux_wayland_portal`, `linux_ydotool`, `linux_perfuncted`, `unavailable`
 and `dry_run`. See [Platform support](platforms.md).
 
+`Ghost tools` reports the checks for `--ghost`. `Ghost home` reports the
+separate mount check for `--ghost-cow-home`. In JSON, read `ghost.check`
+and `ghost.cow_home` for each check's status, summary and remediation.
+Neither check changes `readiness.overall`.
+
 `privacy` reports the privacy preferences file that sessions enforce
 through the [privacy firewall](security.md#privacy-firewall). The
 `privacy` fields never change `readiness`.
@@ -809,13 +814,14 @@ run an older build. Check the result with `opendyv doctor`.
 
 #### Ghost desktop options
 
-On Linux, `run`, `gui` and `mcp` accept the same
-[ghost desktop](platforms.md#ghost-desktops) options. For MCP, set them
-when you start the server. Applications have access to your
-[real home directory](security.md#ghost-desktops).
+On Linux, `run`, `gui` and `mcp` can start a
+[ghost desktop](platforms.md#ghost-desktops). For MCP, set the options
+when you start the server. By default, applications can edit your
+[real home directory](security.md#ghost-desktops) directly.
 
 ```sh
 opendyv run --ghost --launch firefox "Describe the open tabs"
+opendyv run --ghost --ghost-cow-home --launch 'code notes.txt' "Edit notes.txt"
 opendyv gui --ghost --ghost-size 1280x720 --launch firefox --launch 'code "project notes.txt"'
 ```
 
@@ -831,6 +837,18 @@ opendyv gui --ghost --ghost-size 1280x720 --launch firefox --launch 'code "proje
   directly, such as Firefox, Chromium or VS Code. The client splits each
   command into arguments using shell quoting rules without running a
   shell. It leaves `~`, `$HOME` and wildcards literal.
+- `--ghost-cow-home` requires `run --ghost`. It gives the applications a
+  shared, temporary layer for writes to `$HOME`. If the mount fails,
+  startup stops. The GUI, MCP server and `fork` reject this flag.
+
+When the remote session ends successfully, opendyv stops the applications
+and lists added, modified and deleted paths relative to `$HOME`. If there
+are changes, type `y` followed by a space and the code on your terminal
+to apply **all** of them, including deletions. Press Enter to discard.
+A wrong reply, end of input or Ctrl-C at the prompt also discards the edits.
+If either stdin or stdout is redirected, opendyv prints counts only and
+discards the edits. It also discards them without a prompt if you type
+`/quit`, press Ctrl-C during the session or the session fails.
 
 #### Engine discovery
 

@@ -197,7 +197,30 @@ desktop. To prevent that, opendyv gives each supported browser or editor
 a fresh profile or user data directory. It refuses unknown launchers and
 conflicting profile or display options. It removes `OPENDYV_ACCESS_TOKEN`
 and `OPENDYV_ACCOUNT_ID` from the environment of the supervisor and its
-children. Those changes leave the application's access to your files intact.
+children. Applications can still read your files.
+
+### Copy-on-write home directory
+
+With `opendyv run --ghost --ghost-cow-home`, Bubblewrap mounts a
+copy-on-write layer over your live home and mounts the rest of the host
+filesystem read-only. The ghost has a writable private runtime directory.
+An editor can save a file for another application in the ghost to open
+while you still see the original on your desktop. Applications can read
+private files, see changes you make on the host and contact services.
+Discarding the layer cannot undo actions a service took.
+
+After the applications stop, the [terminal review](cli.md#ghost-desktop-options)
+lists paths and change types without showing file contents. Keep applies
+the whole list, including deletions. Even with `--dry-run`, applications
+can write files and you can choose to keep them. Review supports regular
+files and directories and refuses links, special files and mount crossings.
+Keep rechecks the paths and can fail if the host files changed. It copies
+file contents and ordinary permission bits, leaves existing directory
+metadata alone and omits ACLs and extended attributes.
+
+If a rename fails, opendyv tries to undo earlier renames. A crash during
+keep can leave some changes in place and a private `.opendyv-keep-*`
+backup directory in your home. Check those files before removing it.
 
 ### Ghost recovery
 
@@ -205,7 +228,7 @@ Each ghost has its own supervisor and locked runtime directory. The
 supervisor runs in a separate systemd user scope when available and acts
 as a child subreaper so it can track applications that detach. On shutdown,
 opendyv stops that ghost's processes and removes its directory, including
-temporary profiles.
+temporary profiles and any home overlay.
 
 If a client exits on `SIGKILL`, the next ghost you start under the same
 runtime root skips directories locked by live siblings or another cleanup.

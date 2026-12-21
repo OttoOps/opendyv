@@ -102,6 +102,21 @@ second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to
 See the [launch options](cli.md#ghost-desktop-options) and
 [which files a ghost can change](security.md#ghost-desktops).
 
+#### Copy-on-write home directory
+
+For `opendyv run --ghost --ghost-cow-home`, install Bubblewrap with
+`bwrap --overlay` support and enable unprivileged user namespaces and
+OverlayFS. Set `$HOME` to the absolute path of a directory you own,
+with the ghost runtime directory outside it. All applications in the
+ghost see each other's edits during the session. You can keep or discard
+the edits at the terminal after the applications stop.
+
+The `Ghost home` check in `opendyv doctor` tries a temporary mount over
+your home. Startup can still fail if the runtime filesystem cannot store
+the overlay's upper and work directories. If the mount fails, opendyv
+refuses to launch the applications. Regular desktops and shared-home
+ghosts work without this mount.
+
 #### Concurrent ghost desktops
 
 Start `opendyv run --ghost` in a separate terminal for each desktop. Repeating
