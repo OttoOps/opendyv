@@ -447,9 +447,10 @@ Check microphone input and playback separately using the
 - **Input injection**: CoreGraphics / Accessibility via `enigo`.
 - **Audio probe**: CoreAudio via `cpal`.
 
-Grant **Screen Recording** and **Accessibility** permissions to your terminal
-or `opendyv` binary in **System Settings > Privacy & Security** before running
-a live capture, window-tracked privacy session, or input session.
+Live desktop use on macOS still needs verification. In **System Settings >
+Privacy & Security**, grant **Screen Recording** for capture and window
+tracking, **Accessibility** for input and **Microphone** for voice input.
+Check which permissions macOS requests for your terminal or `opendyv` binary.
 
 ### macOS window tracking behavior and limits
 
@@ -504,10 +505,9 @@ Each release tag also builds `.tar.gz` archives for `aarch64-apple-darwin`
 and `x86_64-apple-darwin` on `macos-15`, listed in `SHA256SUMS` with build
 provenance. The release workflow runs the arm64 binary's `--version`. It
 cross-compiles the x86_64 binary on the arm64 runner and checks only its
-architecture. The v0.24.0 binaries are unsigned, and from the first
-release after v0.24.0 the release workflow also signs both binaries with a
-Developer ID under the hardened runtime and has Apple notarize them before
-it publishes the release. The [Code signing policy](code-signing.md#macos-releases) covers
+architecture. Both downloads have carried a Developer ID signature and
+Apple notarization since v0.28.0. The
+[Code signing policy](code-signing.md#macos-releases) covers
 the entitlement, how to check a download, and how permission grants carry
 across updates.
 [Install a release](getting-started.md#macos-archive) covers the download.

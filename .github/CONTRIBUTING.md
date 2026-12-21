@@ -1,9 +1,9 @@
 # Contributing to opendyv
 
 Bug reports, fixes, tests, documentation, and platform improvements for Linux
-(Wayland and X11), Windows, and macOS are welcome. opendyv is an early-stage
-prototype, so the CLI flags, crate APIs, and internal wire adapters can still
-change.
+(Wayland and X11), Windows, and macOS are welcome. See the
+[roadmap](../README.md#roadmap) for desktop coverage and outstanding checks.
+CLI flags, crate APIs and internal wire adapters can change during `0.x`.
 
 Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report
 suspected vulnerabilities through the private route in the

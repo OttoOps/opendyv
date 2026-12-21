@@ -38,6 +38,10 @@ The archive uses the same binary and requires the same libraries.
 
 ### Windows ZIP
 
+The portable Windows executable is [unsigned](code-signing.md#portable-windows-releases).
+Verify the ZIP before you run it. The [Microsoft Store listing](https://github.com/OttoOps/opendyv/issues/198)
+is still pending.
+
 Download `opendyv-<version>-x86_64-pc-windows-msvc.zip` and `SHA256SUMS` from
 the [same release](https://github.com/OttoOps/opendyv/releases/latest) into
 an empty directory. If the release has no Windows ZIP, [build from source](#windows).
@@ -85,9 +89,8 @@ shasum -a 256 --check --ignore-missing SHA256SUMS &&
   gh attestation verify ./opendyv-*-apple-darwin.tar.gz --repo OttoOps/opendyv
 ```
 
-Run `tar -xzf opendyv-*-apple-darwin.tar.gz`. From the first release after
-v0.24.0, the release workflow signs the binary with a Developer ID and Apple
-notarizes it, so macOS runs it even when a browser downloaded the archive.
+Run `tar -xzf opendyv-*-apple-darwin.tar.gz`. Releases from v0.28.0 onward
+include a Developer ID signature and Apple notarization.
 The first run needs a network connection while Gatekeeper fetches the
 notarization ticket. To check the signature yourself, see the
 [Code signing policy](code-signing.md#macos-releases).

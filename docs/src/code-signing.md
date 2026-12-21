@@ -15,19 +15,21 @@ notarization on the binary.
 
 ## Portable Windows releases
 
-The v0.20.0 ZIP predates Authenticode signing. SignPath signing requires
-approval and configuration. Check the executable before relying on a
-Foundation signature.
+The portable ZIP contains an **unsigned** `opendyv.exe`. The project
+[closed the SignPath proposal](https://github.com/OttoOps/opendyv/issues/197)
+and keeps Authenticode signing disabled. Verify the [ZIP checksum and build
+provenance](getting-started.md#windows-zip) before running the executable.
+The [Microsoft Store listing](https://github.com/OttoOps/opendyv/issues/198)
+is a separate effort.
 
-For approved releases, free code signing is provided by
-[SignPath.io](https://signpath.io/), with the certificate issued by
-[SignPath Foundation](https://signpath.org/). The Foundation is the
-certificate holder. OttoOps maintains the project.
+The release workflow retains an optional [SignPath.io](https://signpath.io/)
+step. If enabled after approval, it would use a certificate held by
+[SignPath Foundation](https://signpath.org/). OttoOps maintains the project.
 
 - The [project maintainer](https://github.com/potto007) maintains the source and release
   workflow, reviews external contributions and approves signing requests.
-- Contributors propose changes through pull requests. The release workflow
-  submits only the Windows executable from the tagged build for signing.
+- Contributors propose changes through pull requests. Only the Windows
+  executable from a tagged build would be submitted for signing.
 - The release process requires a valid, timestamped Foundation signature
   when signing is enabled. A failed request stops publication.
 
@@ -37,15 +39,16 @@ From the extracted directory, inspect the executable in PowerShell.
 Get-AuthenticodeSignature .\opendyv.exe | Format-List Status,SignerCertificate,TimeStamperCertificate
 ```
 
-For a signed release, expect `Valid`, a SignPath Foundation signer and a
-timestamp. If any are missing, stop and check the release notes.
+Current releases report `NotSigned`. If a future release advertises SignPath
+signing, expect `Valid`, a SignPath Foundation signer and a timestamp.
+If any are missing from such a release, stop and check the release notes.
 
 ## macOS releases
 
-v0.24.0, the first release with macOS archives, ships unsigned binaries.
-From the first release after v0.24.0, the release workflow signs both macOS
-binaries, `aarch64-apple-darwin` and `x86_64-apple-darwin`, before it
-publishes them. On each `v*` tag, it signs the binary with a Developer ID
+The v0.24.0 archives contain unsigned binaries.
+[v0.28.0](https://github.com/OttoOps/opendyv/releases/tag/v0.28.0) was the
+first published release with signed, notarized binaries for both Apple
+silicon and Intel. On each `v*` tag, the workflow signs each binary with a Developer ID
 certificate from the OttoOps Apple team, under the hardened runtime and the
 identifier `com.ottoops.opendyv`, then has Apple notarize it. The workflow
 publishes the release only after Gatekeeper accepts both binaries as
