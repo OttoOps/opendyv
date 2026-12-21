@@ -209,6 +209,11 @@ while you still see the original on your desktop. Applications can read
 private files, see changes you make on the host and contact services.
 Discarding the layer cannot undo actions a service took.
 
+To review edits, keep stdin and stdout connected to a terminal and let
+the remote session end successfully. **Ending the session with `/quit`,
+`/exit` or Ctrl-C discards pending edits without review.** A failed session
+or redirected stdin or stdout also causes opendyv to discard the edits.
+
 After the applications stop, the [terminal review](cli.md#ghost-desktop-options)
 lists paths and change types without showing file contents. If a path
 contains the session's access token or account ID, opendyv stops the

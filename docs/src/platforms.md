@@ -108,8 +108,9 @@ For `opendyv run --ghost --ghost-cow-home`, install Bubblewrap with
 `bwrap --overlay` support and enable unprivileged user namespaces and
 OverlayFS. Set `$HOME` to the absolute path of a directory you own,
 with the ghost runtime directory outside it. All applications in the
-ghost see each other's edits during the session. You can keep or discard
-the edits at the terminal after the applications stop.
+ghost see each other's edits during the session. Let Skydive end the session
+successfully to [review the edits in the terminal](cli.md#ghost-desktop-options).
+Ending it yourself with `/quit`, `/exit` or Ctrl-C discards the edits.
 
 The `Ghost home` check in `opendyv doctor` tries a temporary mount over
 your home. Startup can still fail if the runtime filesystem cannot store
