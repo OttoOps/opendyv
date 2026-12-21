@@ -254,6 +254,14 @@ jobs:
           head_reviews() {
             gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" --jq '.[] | {login:.user.login,commit_id,state,body}' |
               jq -s --arg head "$head" '
+                def copilot_comment:
+                  if test("\\A\\s*Copilot was unable to review this pull request"; "i") then
+                    if test("insufficient remaining quota"; "i") then "THROTTLED" else "PENDING" end
+                  elif test("\\A\\s*((github )?copilot[: ]+)?(" +
+                    "not enough credits|out of credits|insufficient credits|credits exhausted|" +
+                    "(credit limit|usage limit|quota|rate[- ]?limit) (reached|exceeded|exhausted|hit)|" +
+                    "rate[- ]?limited|(http 429[: ]+)?too many requests|throttled)[.!]?\\s*\\z"; "i")
+                  then "THROTTLED" else "COMMENTED" end;
                 {"coderabbitai[bot]":"CodeRabbit", "heydeer[bot]":"HeyDeer",
                  "chatgpt-codex-connector[bot]":"Codex", "copilot-pull-request-reviewer[bot]":"Copilot"} as $bots
                 | reduce (.[] | select(.commit_id == $head)) as $review ({};
@@ -261,10 +269,9 @@ jobs:
                     | if $bot == null then .
                       elif ($review.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED")) then
                         .[$bot] = $review.state
-                      elif $bot == "Copilot" and $review.state == "COMMENTED" and .Copilot != "CHANGES_REQUESTED" then
-                        .Copilot = (if ($review.body // "" | test(
-                          "not enough credits|out of credits|insufficient credits|credit limit|usage limit|quota (exceeded|exhausted)|rate[- ]?limit(ed| exceeded| reached| hit)|too many requests|throttled"; "i"))
-                          then "THROTTLED" else "COMMENTED" end)
+                      elif $bot == "Copilot" and $review.state == "COMMENTED"
+                          and (.Copilot | IN("APPROVED","CHANGES_REQUESTED","COMMENTED") | not) then
+                        .Copilot = ($review.body // "" | copilot_comment)
                       else . end)'
           }
 
@@ -296,7 +303,7 @@ jobs:
           }
 
           eval_codex() {
-            local comments state status commit_date recent_body
+            local comments state status commit_date summary_date recent_body
             comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
               --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | {body,created_at,updated_at}' |
               jq -s --arg head "$head" '
@@ -305,25 +312,23 @@ jobs:
                     .review = (.body | capture("codex-review-state:v1 (?<json>\\{.*\\}) -->").json | fromjson? | .code_review)
                     | select(.review.commit_sha == $head)
                   else . end)') || lookup_failed Codex
-            state=$(jq '[.[].review | select(. != null)] | last // {}' <<<"$comments")
-            status=$(jq -r '.status // ""' <<<"$state")
+            state=$(jq '[.[] | select(.review != null)] | last // {}' <<<"$comments")
+            status=$(jq -r '.review.status // ""' <<<"$state")
             commit_date=$(gh api "repos/$REPO/commits/$head" --jq '.commit.committer.date // ""' || true)
-            recent_body=$(jq -r --arg since "$commit_date" \
-              '[.[] | select($since != "" and .created_at >= $since)] | last | .body // ""' <<<"$comments")
+            summary_date=$(jq -r '.updated_at // .created_at // ""' <<<"$state")
+            recent_body=$(jq -r --arg since "$commit_date" --arg summary "$summary_date" '
+              [.[] | select(.review == null and $since != "" and .created_at >= $since and .created_at >= $summary)]
+              | last | .body // ""' <<<"$comments")
             if [[ $status == completed ]]; then
-              if [[ $(jq -r '.has_unresolved_findings // false' <<<"$state") == true ]]; then
+              if [[ $(jq -r '.review.has_unresolved_findings // false' <<<"$state") == true ]]; then
                 set_result fail "Codex has unresolved findings on $short; fix or resolve its threads"
               else
                 set_result pass "Codex reviewed $short; resolve its threads to merge"
               fi
-            elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
-              if [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
-                set_result throttled "Codex credit/rate-limited on $short"
-              else
-                set_result pending "Codex review $status on $short; comment @codex review to retry"
-              fi
-            elif [[ -n $recent_body ]] && is_credit_or_rate_limited "$recent_body"; then
+            elif is_credit_or_rate_limited "$(jq -r '.body // ""' <<<"$state")" || is_credit_or_rate_limited "$recent_body"; then
               set_result throttled "Codex credit/rate-limited on $short"
+            elif [[ $status =~ ^(failed|error|errored|cancelled|canceled|skipped)$ ]]; then
+              set_result pending "Codex review $status on $short; comment @codex review to retry"
             elif [[ -z $status ]]; then
               set_result pending "Waiting for Codex to review $short"
             else
