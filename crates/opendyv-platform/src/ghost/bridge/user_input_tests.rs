@@ -1,5 +1,7 @@
 use super::*;
-use crate::{GhostDesktop, GhostTarget, ReadinessStatus, input::InputDriver, wayland_portal::EisClient};
+use crate::GhostTarget;
+#[cfg(test)]
+use crate::{GhostDesktop, ReadinessStatus, input::InputDriver, wayland_portal::EisClient};
 use wayland_client::WEnum;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -15,12 +17,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 #[derive(Default)]
-struct Receiver {
+pub struct Receiver {
     configured: bool,
-    position: Option<(f64, f64)>,
-    scroll: Vec<(Axis, i32)>,
-    buttons: Vec<(u32, bool)>,
-    keys: Vec<(u32, bool)>,
+    pub position: Option<(f64, f64)>,
+    pub scroll: Vec<(Axis, i32)>,
+    pub buttons: Vec<(u32, bool)>,
+    pub keys: Vec<(u32, bool)>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Receiver {
@@ -99,7 +101,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Receiver {
     }
 }
 
-fn receive_on(target: &GhostTarget) -> (EventQueue<Receiver>, Receiver) {
+pub fn receive_on(target: &GhostTarget) -> (EventQueue<Receiver>, Receiver) {
     let connection = Connection::from_socket(UnixStream::connect(target.wayland_socket()).unwrap()).unwrap();
     let (globals, mut queue) = registry_queue_init::<Receiver>(&connection).unwrap();
     let qh = queue.handle();

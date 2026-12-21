@@ -78,9 +78,23 @@ pointer and keyboard. Privacy window tracking binds strictly to the ghost's
 own Sway IPC socket and private session bus (never host `$SWAYSOCK`,
 `$DISPLAY`, or `$DBUS_SESSION_BUS_ADDRESS`) and fails closed without falling
 back to host state if tracking is missing, stale, or disconnected. The
-launcher stays on your desktop and shows a post-redaction watch-only preview
-when video is on (applying app rules, live region masks, App Lens, and panic
-curtain). Clicking the preview sends no input.
+launcher shows the ghost after it applies app rules, region masks, the
+lens and the curtain.
+
+The preview in `opendyv gui --ghost` starts in watch mode.
+Click **Take over** to pause agent input and drive the ghost with your
+mouse and keyboard. Click inside the picture to focus a window, then
+type using the ghost's US keyboard layout. **Esc** stops the session.
+The curtain shortcut still works.
+
+If the launcher loses focus or you raise the curtain, opendyv releases
+your keys and mouse buttons and keeps the agent paused.
+Click **Resume control** to keep driving or **Hand back** to let the
+agent drive again.
+
+Take-over requires live video of the full ghost desktop. Exit the lens
+and close the window picker first. With `--dry-run`, the preview stays
+in watch mode.
 
 The default desktop is 1280x800 at scale 1. At the default 4 frames per
 second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to

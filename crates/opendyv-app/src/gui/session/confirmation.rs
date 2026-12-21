@@ -56,6 +56,10 @@ impl Confirmations {
         self.0.lock().unwrap().take_if(|dialog| dialog.id == id)
     }
 
+    pub fn pending(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     pub fn dismiss(&self) {
         self.0.lock().unwrap().take();
     }

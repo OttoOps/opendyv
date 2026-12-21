@@ -820,8 +820,9 @@ opendyv gui --ghost --ghost-size 1280x720 --launch firefox --launch 'code "proje
 ```
 
 - `--ghost` starts a private Wayland desktop for the session. The GUI
-  preview is watch-only and displays post-redaction frames (after app rules,
-  region masks, App Lens, and panic curtain are applied).
+  preview starts in watch mode and shows the same redactions as the shared
+  video. Use [Take over and Hand back](platforms.md#ghost-desktops) to
+  switch who drives the ghost.
 - `--ghost-size WxH` requires `--ghost` and defaults to `1280x800`. Each
   side must be 16 to 8192 pixels, with at most 16,777,216 pixels total.
   Use `1280x720` for 1:1 video at the default frame rate and width limit.

@@ -338,6 +338,7 @@ impl SessionFlags {
                 size: self.ghost_size,
                 launch: self.launch,
                 preview: Default::default(),
+                control: None,
                 attached: None,
             }),
             initial_prompt,
