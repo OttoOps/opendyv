@@ -358,45 +358,41 @@ fn stop(tx: &Stop, outcome: &'static str) {
     });
 }
 
-/// The idle clock of one task (`--idle-finish`). `Some(t)` counts from `t`; `None` while a command
-/// runs and before the session connects. `wait` and `sleep` neither restart nor pause it.
-type IdleClock = watch::Sender<Option<Instant>>;
+#[derive(Clone, Copy)]
+enum IdleClock {
+    Unarmed,
+    Running(u64),
+    QuietSince(Instant),
+}
 
-fn idle_activity(event: &SessionEvent, clock: &IdleClock) {
-    let now = Some(Instant::now());
-    let keeps_time = |kind: &CommandKind| matches!(kind, CommandKind::Wait | CommandKind::Sleep);
-    match event {
-        SessionEvent::Connected => {
-            clock.send_replace(now);
-        }
-        SessionEvent::Action { kind, .. } if !keeps_time(kind) => {
-            clock.send_replace(None);
-        }
-        SessionEvent::CommandResult { kind, .. } if !keeps_time(kind) => {
-            clock.send_replace(now);
-        }
-        SessionEvent::Status(_) | SessionEvent::Safety { .. } => {
-            // While a command runs the clock stays paused.
-            clock.send_modify(|last| {
-                if last.is_some() {
-                    *last = now;
-                }
-            });
-        }
-        _ => {}
+impl IdleClock {
+    fn observe(&mut self, event: &SessionEvent) -> bool {
+        *self = match (*self, event) {
+            (_, SessionEvent::Action { seq, kind, .. }) if !matches!(kind, CommandKind::Wait | CommandKind::Sleep) => {
+                Self::Running(*seq)
+            }
+            (Self::Running(active), SessionEvent::CommandResult { seq, .. }) if active == *seq => {
+                Self::QuietSince(Instant::now())
+            }
+            (Self::QuietSince(_), SessionEvent::Status(_) | SessionEvent::Safety { .. }) => {
+                Self::QuietSince(Instant::now())
+            }
+            _ => return false,
+        };
+        true
     }
 }
 
-/// Resolves once the clock has run `limit` without activity.
-async fn idle_expired(clock: &mut watch::Receiver<Option<Instant>>, limit: Duration) {
+async fn idle_expired(clock: &mut watch::Receiver<IdleClock>, limit: Duration) {
     loop {
-        let last = *clock.borrow_and_update();
-        let changed = match last {
-            Some(last) => tokio::select! {
-                _ = tokio::time::sleep_until(last + limit) => return,
+        let state = *clock.borrow_and_update();
+        let changed = match state {
+            IdleClock::QuietSince(last) => tokio::select! {
+                biased;
                 changed = clock.changed() => changed,
+                _ = tokio::time::sleep_until(last + limit) => return,
             },
-            None => clock.changed().await,
+            IdleClock::Unarmed | IdleClock::Running(_) => clock.changed().await,
         };
         if changed.is_err() {
             return std::future::pending().await;
@@ -485,7 +481,7 @@ impl Active {
         runner: impl FnOnce(RunOptions, SessionHooks, Shutdown, Output) -> F,
     ) -> Self {
         let (tx, mut rx) = watch::channel(None);
-        let (idle, mut idle_rx) = watch::channel(None);
+        let (idle, mut idle_rx) = watch::channel(IdleClock::Unarmed);
         let idle_limit = opts.idle_finish;
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
@@ -495,7 +491,9 @@ impl Active {
             let summary = summary.clone();
             let tx = tx.clone();
             Arc::new(move |event| {
-                idle_activity(&event, &idle);
+                if idle_limit.is_some() {
+                    idle.send_if_modified(|clock| clock.observe(&event));
+                }
                 let mut summary = summary.lock().unwrap();
                 let message = summary.event(event, &tx);
                 if let (Some(token), Some(message)) = (&progress, message) {
@@ -535,6 +533,7 @@ impl Active {
                 }
             };
             tokio::select! {
+                biased;
                 _ = rx.changed() => {}
                 _ = limit => stop(&timeout, "timeout"),
                 _ = idle => stop(&timeout, "idle"),
@@ -551,7 +550,7 @@ impl Active {
                 summary.error = Some(err.to_string());
             }
             summary.outcome = match *finished.borrow() {
-                Some(outcome @ ("timeout" | "cancelled" | "idle")) => outcome,
+                Some(outcome @ ("timeout" | "cancelled")) => outcome,
                 _ if summary.error.is_some() => "error",
                 _ if summary.outcome == "denied" => "denied",
                 Some("closed") | None => "cancelled",
@@ -1458,9 +1457,94 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn idle_waits_for_a_command_even_after_status_and_skipped_results() {
+        let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 60, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            (hooks.observe)(SessionEvent::Status("starting".into()));
+            cancelled_command(&hooks, 0);
+            quiet(&mut shutdown, 10).await;
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "idle", "{result}");
+        assert!(elapsed >= Duration::from_secs(15) && elapsed < Duration::from_secs(16), "{elapsed:?}");
+    }
+
+    fn cancelled_command(hooks: &SessionHooks, seq: u64) {
+        (hooks.observe)(SessionEvent::CommandResult {
+            seq,
+            command_id: "queued".into(),
+            kind: CommandKind::Click,
+            ok: false,
+            error: Some("command cancelled".into()),
+            output: None,
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_queued_command_does_not_resume_the_idle_clock() {
+        let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 60, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Click);
+            cancelled_command(&hooks, 2);
+            (hooks.observe)(SessionEvent::Status("still running".into()));
+            quiet(&mut shutdown, 12).await;
+            done(&hooks, CommandKind::Click);
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "idle", "{result}");
+        assert_eq!(result["structuredContent"]["failed_commands"], 1);
+        assert!(elapsed >= Duration::from_secs(17) && elapsed < Duration::from_secs(18), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_preserves_a_denied_confirmation() {
+        let (result, _) = scripted_task(&["--idle-finish", "5"], 60, |hooks, shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Confirm);
+            (hooks.observe)(SessionEvent::CommandResult {
+                seq: 1,
+                command_id: "ask".into(),
+                kind: CommandKind::Confirm,
+                ok: false,
+                error: Some("confirmation denied".into()),
+                output: None,
+            });
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "denied", "{result}");
+        assert_eq!(result["isError"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_preserves_teardown_errors() {
+        let (result, _) = scripted_task(&["--idle-finish", "5"], 60, |hooks, shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
+            shutdown.await;
+            (hooks.observe)(SessionEvent::Error("Could not release all held inputs".into()));
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "error", "{result}");
+        assert_eq!(result["structuredContent"]["error"], "Could not release all held inputs");
+        assert_eq!(result["isError"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_timeout_still_wins_when_it_comes_before_the_idle_clock() {
         let (result, elapsed) = scripted_task(&["--idle-finish", "5"], 3, |hooks, shutdown| async move {
             (hooks.observe)(SessionEvent::Connected);
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
             shutdown.await;
             Ok(())
         })

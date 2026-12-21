@@ -1108,18 +1108,16 @@ task. Closing stdin stops the session and exits the server after cleanup.
 
 Skydive doesn't always send `task.finish`, so a task can sit quiet until
 `timeout_secs`. Start the server with `--idle-finish <SECS>` to end it
-sooner. The idle clock starts when the session connects. Skydive actions,
-command results, status labels and safety events restart it, and it pauses
-while a command runs. `wait` and `sleep` commands don't count as activity.
-When it runs out, the task ends with outcome `idle`. If you also set
-`timeout_secs`, whichever comes first ends the task. Without the flag there's
-no idle finish.
+sooner. The idle clock starts when the first command completes. Each new
+command pauses the clock until its own result arrives. The clock ignores
+`wait` and `sleep` entirely. Status labels and safety events restart the
+clock only while it is counting. Set `timeout_secs` to limit the whole
+session, including the wait for the first command.
 
-`idle` means Skydive went quiet, not that the work is done. A download that
-you asked Skydive to open could still be running when the clock runs out. The
-result is not an error (`isError: false`), so check that the work really is
-done before you rely on it. Only `finished` means Skydive said the task is
-complete.
+A clean idle exit returns `idle` with `isError: false`. If a confirmation or
+safety check denied the task, the result stays `denied`. A shutdown failure
+returns `error`. Check the work after an idle exit. For example, a file you
+asked Skydive to download and open could still be downloading.
 
 The tool returns JSON in `structuredContent` and as text. The `outcome` is
 `finished`, `idle`, `cancelled`, `denied`, `error` or `timeout`. Only `finished`
