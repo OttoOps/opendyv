@@ -213,8 +213,35 @@ for previous in APPROVED COMMENTED; do
   fixture_reviews=$(reviews "$copilot" "$previous" COMMENTED | jq --arg body "$quota_notice" '.[1].body=$body')
   expect success "Copilot quota notice preserves $previous"
 done
-fixture_reviews=$(reviews "$copilot" COMMENTED | jq '.[0].body="Copilot was unable to review this pull request due to an internal error."')
-expect pending 'Copilot service error cannot pass or establish throttling' 'Waiting for Copilot'
+error_notice='Copilot encountered an error and was unable to review this pull request. You can try again.'
+file_limit="Copilot wasn't able to review this pull request because it exceeds the maximum number of files (300)."
+fixture_body=$provenance
+for notice in "$error_notice" "$file_limit" \
+    'Copilot wasn’t able to review this pull request because it exceeds the maximum number of files (300).' \
+    "Copilot wasn't able to review any files." 'Copilot wasn’t able to review any files.' \
+    'Copilot was unable to review any files.' \
+    'Copilot was unable to review this pull request due to an internal error.' \
+    'Copilot was unable to review this pull request. Check for insufficient remaining quota.'; do
+  fixture_reviews=$(reviews "$copilot" COMMENTED | jq --arg body "$notice" '.[0].body=$body')
+  expect pending "Copilot cannot use provenance for $notice" 'Waiting for Copilot'
+done
+quota_limit='Copilot was unable to review this pull request because the user who requested the review has reached their quota limit.'
+fixture_reviews=$(reviews "$copilot" COMMENTED | jq --arg body "$quota_limit" '.[0].body=$body')
+expect success 'Copilot quota limit permits first-party fallback' 'passed via review-loop'
+fixture_repo=example/fork
+expect pending 'Copilot quota limit cannot pass a fork' 'copilot credit/rate-limited'
+fixture_repo=$REPO fixture_body=''
+expect pending 'Copilot quota limit alone cannot pass' 'copilot credit/rate-limited'
+for notice in "$error_notice" "$file_limit" "$quota_limit"; do
+  fixture_reviews=$(reviews "$copilot" APPROVED COMMENTED | jq --arg body "$notice" '.[1].body=$body')
+  expect success "Copilot approval survives $notice" 'Copilot approved'
+  fixture_reviews=$(reviews "$copilot" COMMENTED COMMENTED | jq --arg body "$notice" '.[1].body=$body')
+  expect success "Completed Copilot review survives $notice" 'Copilot reviewed'
+  fixture_reviews=$(reviews "$copilot" CHANGES_REQUESTED COMMENTED | jq --arg body "$notice" '.[1].body=$body')
+  expect failure "Copilot rejection survives $notice" 'Copilot requested changes'
+done
+fixture_reviews=$(reviews "$copilot" COMMENTED | jq --arg body "This PR handles: $error_notice" '.[0].body=$body')
+expect success 'Copilot can review code handling a service notice' 'Copilot reviewed'
 fixture_reviews=$(reviews "$copilot" COMMENTED | jq '.[0].body="Usage limit reached"')
 fixture_coderabbit_comment='Rate limited by CodeRabbit'
 fixture_codex='{"commit_sha":"abc1234","status":"skipped"}' fixture_codex_notice='Not enough credits'
