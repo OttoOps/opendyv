@@ -98,6 +98,12 @@ enum Commands {
 
 #[derive(Debug, clap::Args)]
 struct SessionArgs {
+    #[arg(
+        long,
+        requires = "ghost",
+        help = "Review ghost home changes before applying them on Linux. Without a terminal, discard them"
+    )]
+    ghost_cow_home: bool,
     #[arg(long, help = "Record a redacted draft and offer Save as procedure after success")]
     record_procedure: bool,
     #[arg(
@@ -127,6 +133,7 @@ struct SessionArgs {
 }
 
 #[derive(Debug, clap::Args)]
+#[command(mut_arg("ghost_cow_home", |arg| arg.hide(true)))]
 struct GuiArgs {
     #[arg(
         long,
@@ -305,6 +312,9 @@ fn parse_launch(raw: &str) -> Result<Box<[String]>, &'static str> {
 impl From<SessionArgs> for RunOptions {
     fn from(args: SessionArgs) -> Self {
         let mut options = args.session.options(args.prompt, args.no_audio);
+        if let Some(ghost) = &mut options.ghost {
+            ghost.cow_home = args.ghost_cow_home;
+        }
         options.record_procedure = args.record_procedure;
         options.save_as_procedure = args.save_as_procedure;
         options.privacy.cli = args.privacy.cli_privacy();
@@ -335,6 +345,7 @@ impl SessionFlags {
             record_procedure: false,
             save_as_procedure: None,
             ghost: self.ghost.then(|| GhostOptions {
+                cow_home: false,
                 size: self.ghost_size,
                 launch: self.launch,
                 preview: Default::default(),
@@ -411,7 +422,16 @@ fn launch_command(args: Vec<std::ffi::OsString>, packaged: bool) -> Result<Comma
     if packaged && args.len() == 1 {
         return Cli::try_parse_from(["opendyv", "gui", "--dry-run"]).map(|cli| cli.command);
     }
-    Cli::try_parse_from(args).map(|cli| cli.command)
+    let command = Cli::try_parse_from(args)?.command;
+    if let Commands::Gui(gui) = &command
+        && gui.args.ghost_cow_home
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--ghost-cow-home requires terminal review. Use opendyv run --ghost --ghost-cow-home instead of gui.\n",
+        ));
+    }
+    Ok(command)
 }
 
 fn exit_with_notice(err: clap::Error, top_level: bool) -> ! {
@@ -466,7 +486,8 @@ async fn main() -> Result<ExitCode> {
     | Commands::Mcp(McpArgs { session, .. }) = &command
         && session.ghost
     {
-        check_ghost_prerequisites(&probe_ghost_readiness())?;
+        let cow_home = matches!(&command, Commands::Run(args) if args.ghost_cow_home);
+        check_ghost_prerequisites(&probe_ghost_readiness(), cow_home)?;
     }
 
     match command {
@@ -601,7 +622,7 @@ impl DoctorReadiness {
     }
 }
 
-fn check_ghost_prerequisites(ghost: &GhostReadiness) -> Result<()> {
+fn check_ghost_prerequisites(ghost: &GhostReadiness, cow_home: bool) -> Result<()> {
     if ghost.check.status != ReadinessStatus::Ready {
         let hint = if ghost.check.remediation.is_empty() {
             "Use --ghost on a Linux system with sway and dbus-daemon".into()
@@ -609,6 +630,10 @@ fn check_ghost_prerequisites(ghost: &GhostReadiness) -> Result<()> {
             ghost.check.remediation.join(". ")
         };
         anyhow::bail!("Cannot start --ghost. {}. {hint}.", ghost.check.summary);
+    }
+    if cow_home && ghost.cow_home.status != ReadinessStatus::Ready {
+        let check = &ghost.cow_home;
+        anyhow::bail!("Cannot start --ghost-cow-home. {}. {}", check.summary, check.remediation.join(". "));
     }
     Ok(())
 }
@@ -1085,6 +1110,11 @@ fn format_doctor_report_human(report: &DoctorReport) -> String {
     for hint in &ghost.check.remediation {
         let _ = writeln!(out, "    - {hint}");
     }
+    let home = &ghost.cow_home;
+    let _ = writeln!(out, "  Ghost home     : [{}] {}", home.status.as_label(), home.summary);
+    for hint in &home.remediation {
+        let _ = writeln!(out, "    - {hint}");
+    }
 
     for note in &diag.notes {
         let _ = writeln!(out, "  Note           : {note}");
@@ -1492,6 +1522,28 @@ mod tests {
     }
 
     #[test]
+    fn cow_home_is_opt_in_and_only_gates_the_requested_mode() {
+        let cli = Cli::try_parse_from(["opendyv", "run", "--ghost", "--ghost-cow-home"]).unwrap();
+        let Commands::Run(args) = cli.command else { unreachable!() };
+        assert!(RunOptions::from(args).ghost.unwrap().cow_home);
+        let mut ghost = GhostReadiness {
+            check: ReadinessCheck { status: ReadinessStatus::Ready, summary: "Found sway".into(), remediation: vec![] },
+            cow_home: ReadinessCheck {
+                status: ReadinessStatus::Unavailable,
+                summary: "OverlayFS unavailable".into(),
+                remediation: vec![],
+            },
+            systemd_run: false,
+        };
+        check_ghost_prerequisites(&ghost, false).unwrap();
+        assert!(check_ghost_prerequisites(&ghost, true).is_err());
+        ghost.cow_home.status = ReadinessStatus::Ready;
+        check_ghost_prerequisites(&ghost, true).unwrap();
+        ghost.check.status = ReadinessStatus::Unavailable;
+        assert!(check_ghost_prerequisites(&ghost, true).is_err());
+    }
+
+    #[test]
     fn run_and_gui_parse_ghost_size_and_launch_argv() {
         for command in ["run", "gui"] {
             let options = |args: &[&str]| {
@@ -1514,6 +1566,7 @@ mod tests {
             .unwrap();
             assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
             let ghost = opts.ghost.unwrap();
+            assert!(!ghost.cow_home);
             assert_eq!(ghost.size, (960, 640));
             assert_eq!(ghost.launch.len(), 2);
             assert_eq!(&*ghost.launch[0], &["editor", "a b", "", "path with spaces"]);
@@ -2308,6 +2361,8 @@ mod tests {
         let json_str = serde_json::to_string_pretty(&json_val).unwrap();
         let human = format_doctor_report_human(&report);
 
+        assert_eq!(json_val["ghost"]["cow_home"]["status"], "unavailable");
+        assert!(human.contains("Ghost home     : [UNAVAILABLE] Missing bwrap"));
         assert_eq!(json_val["ghost"]["check"]["status"], "unavailable");
         assert_eq!(json_val["ghost"]["systemd_run"], false);
         assert!(human.contains("Ghost tools    : [UNAVAILABLE] Missing sway"));

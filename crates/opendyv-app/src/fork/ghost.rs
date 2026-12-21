@@ -172,6 +172,7 @@ impl BranchRunner for GhostRunner {
             options.no_discovery = true;
         }
         options.ghost = Some(GhostOptions {
+            cow_home: false,
             size: self.size,
             launch: Vec::new(),
             preview: GhostPreview::default(),

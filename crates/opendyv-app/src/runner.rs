@@ -1,5 +1,6 @@
 mod audio_summary;
 pub(crate) mod ghost_control;
+mod ghost_home;
 mod shutdown;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -60,6 +61,7 @@ const MAX_LOCAL_CONFIRMATIONS: usize = 8;
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
 pub struct GhostOptions {
+    pub cow_home: bool,
     pub size: (u32, u32),
     pub launch: Vec<Box<[String]>>,
     pub preview: GhostPreview,
@@ -71,6 +73,7 @@ pub struct GhostOptions {
 impl Clone for GhostOptions {
     fn clone(&self) -> Self {
         Self {
+            cow_home: self.cow_home,
             size: self.size,
             launch: self.launch.clone(),
             preview: GhostPreview::default(),
@@ -6219,14 +6222,24 @@ async fn run_authenticated(
     let destination = opts.save_as_procedure.take();
     let mut recording = None;
     if let Some(ghost) = opts.ghost.take() {
+        ensure!(
+            !ghost.cow_home || (hooks.is_none() && ghost.attached.is_none()),
+            "--ghost-cow-home requires opendyv run"
+        );
         if ghost.attached.is_some() {
             ensure!(ghost.launch.is_empty(), "an attached ghost desktop launches its own applications");
             run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording, end).await?;
         } else {
-            let mut desktop = SessionGhost::start(ghost.size, opts.dry_run).await?;
+            let cow_home = ghost.cow_home;
+            let mut desktop = SessionGhost::start(ghost.size, opts.dry_run, cow_home).await?;
             let ghost = Some((Some(&mut desktop), ghost));
-            let result = run_on_desktop(opts, creds, target, hooks, shutdown, ghost, &mut recording, end).await;
-            finish_ghost(result, desktop.stop().await)?;
+            let result =
+                run_on_desktop(opts, creds, target, hooks, shutdown.as_mut(), ghost, &mut recording, end).await;
+            if cow_home && result.is_ok() && end.recorded() == Some(ShutdownReason::RemoteClose) {
+                ghost_home::review(desktop, creds, shutdown).await?;
+            } else {
+                finish_ghost(result, desktop.stop().await)?;
+            }
         }
     } else {
         run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording, end).await?;
@@ -6324,11 +6337,16 @@ impl SessionGhost {
         response.await.context("ghost worker stopped")
     }
 
-    async fn start((width, height): (u32, u32), dry_run: bool) -> Result<Self> {
+    async fn start((width, height): (u32, u32), dry_run: bool, cow_home: bool) -> Result<Self> {
+        let start = if cow_home { GhostDesktop::start_cow_home } else { GhostDesktop::start };
         let ghost =
-            Self::run_if_active(move || GhostDesktop::start(width, height, dry_run).map(|desktop| Self(Some(desktop))))
-                .await??;
+            Self::run_if_active(move || start(width, height, dry_run).map(|desktop| Self(Some(desktop)))).await??;
         Ok(ghost)
+    }
+
+    async fn review_home(mut self) -> Result<opendyv_platform::GhostHomeReview> {
+        let desktop = self.0.take().expect("ghost ready");
+        Self::run_if_active(move || desktop.review_home()).await?.context("Failed to review ghost home changes")
     }
 
     fn target(&self) -> &GhostTarget {
@@ -6781,7 +6799,7 @@ async fn read_reply(prompt: &str) -> Result<String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("interactive terminal required")
     }
-    print!("{prompt}");
+    write!(std::io::stdout(), "{prompt}")?;
     std::io::stdout().flush()?;
     let (tx, mut rx) = mpsc::channel(1);
     let handle = StdinHandle::spawn_stdio(tx)?;

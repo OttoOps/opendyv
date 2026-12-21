@@ -1,13 +1,15 @@
 #![cfg(unix)]
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "support/pty.rs"]
+mod pty;
 
 const BIN: &str = env!("CARGO_BIN_EXE_opendyv");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -44,22 +46,6 @@ fn opendyv(config: &Path, releases: &str, args: &[&str]) -> Command {
     cmd
 }
 
-fn cloexec(fd: &OwnedFd) {
-    assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
-}
-
-fn pty() -> (File, OwnedFd) {
-    let (mut master, mut slave) = (-1, -1);
-    let opened = unsafe {
-        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
-    };
-    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    cloexec(&master);
-    cloexec(&slave);
-    (File::from(master), slave)
-}
-
 struct Run {
     stdout: String,
     stderr: String,
@@ -67,7 +53,7 @@ struct Run {
 }
 
 fn on_terminal(mut cmd: Command) -> Run {
-    let (mut master, slave) = pty();
+    let (mut master, slave) = pty::open();
     cmd.stdout(Stdio::piped()).stderr(slave);
     let started = Instant::now();
     let mut child = cmd.spawn().unwrap();

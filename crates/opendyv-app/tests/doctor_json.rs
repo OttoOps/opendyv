@@ -602,4 +602,24 @@ fn ghost_tool_presence_does_not_claim_compositor_compatibility() {
     assert!(check["summary"].as_str().unwrap().contains("unverified"));
     let text = doctor(&[]);
     assert!(text.contains("Ghost tools") && text.contains("unverified"));
+    let overlay = &report["ghost"]["cow_home"];
+    assert_eq!(overlay["status"], "unavailable");
+    let summary = overlay["summary"].as_str().unwrap();
+    let hint = overlay["remediation"][0].as_str().unwrap();
+    assert!(summary.contains("Missing bwrap"));
+    assert!(text.contains(&format!("Ghost home     : [UNAVAILABLE] {summary}")) && text.contains(hint), "{text}");
+
+    let result = isolated_doctor_cmd(temp.path())
+        .env("PATH", temp.path())
+        .args(["run", "--ghost", "--ghost-cow-home"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        !result.status.success()
+            && error.contains("--ghost-cow-home")
+            && error.contains(summary)
+            && error.contains(hint),
+        "{error}"
+    );
 }
