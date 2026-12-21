@@ -168,11 +168,18 @@ It records GNOME coverage apart from the X11 and Sway sessions
 
 - The same `code` output gates it, so it runs whenever `lab-smoke` runs.
   When it does not run, the pull request shows it as skipped.
-- It builds `opendyv-lab-gnome:local` from `lab/Containerfile.gnome` on the
-  runner and runs `lab/container gnome`. The image is not published.
-  `Swatinem/rust-cache` keeps the build output under
-  `lab-cache/target-gnome`, keyed by a hash of the image's inputs, and saves
-  it only from `main` and manual dispatches.
+- It pulls the GNOME image and runs `lab/container gnome`. The
+  `candidate-image-gnome` and `publish-image-gnome` jobs stage and publish
+  the image from `main` as they do the Ubuntu 24.04 image, under
+  `gnome-` tags in the same package. Its tag hashes
+  `lab/Containerfile.gnome` in place of `lab/Containerfile`, and only
+  `lab smoke GNOME` has to pass before promotion. If the tag is missing or
+  inaccessible, the job builds the image from its checkout. A failed pull
+  of a staged digest fails the job instead. See
+  [ADR-0021](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0021-gnome-lab-image.md).
+- `Swatinem/rust-cache` keeps the build output under
+  `lab-cache/target-gnome`, keyed by the image ID, and saves it only from
+  `main` and manual dispatches.
 - `check` does not depend on it, so a failing GNOME session does not block a
   merge. A failure uploads any kept `lab-cache/runs/opendyv-lab-smoke-gnome-*`
   directory as an artifact.
