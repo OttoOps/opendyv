@@ -191,6 +191,30 @@ for state in DISMISSED PENDING; do
 done
 fixture_reviews=$(reviews "$copilot" COMMENTED | jq '.[0].body="Review of quota handling"')
 expect success 'Copilot can review changes to quota handling'
+for overview in 'This PR improves handling of HTTP 429 Too Many Requests' 'Review of usage limits' $'Overview\nRate limit exceeded\nFix the retry'; do
+  fixture_reviews=$(reviews "$copilot" COMMENTED | jq --arg body "$overview" '.[0].body=$body')
+  expect success "Copilot overview counts as a review: $overview"
+done
+fixture_reviews=$(reviews "$copilot" APPROVED COMMENTED | jq '.[1].body="Usage limit reached"')
+expect success 'throttled Copilot retry preserves approval' 'Copilot approved'
+fixture_reviews=$(reviews "$copilot" COMMENTED COMMENTED | jq '.[1].body="Usage limit reached"')
+expect success 'throttled Copilot retry preserves completed review'
+fixture_reviews=$(reviews "$copilot" APPROVED DISMISSED COMMENTED)
+expect success 'Copilot can submit a fresh review after dismissal' 'Copilot reviewed'
+fixture_reviews=$(reviews "$copilot" APPROVED DISMISSED COMMENTED | jq '.[2].body="Copilot: Rate limit exceeded."')
+expect pending 'a service notice after dismissal is not a new pass'
+REVIEWER=copilot
+quota_notice='Copilot was unable to review this pull request because the user who requested the review has insufficient remaining quota.'
+for advice in '' $' Try a lower effort level.\n\nChoose a different billing source.'; do
+  fixture_reviews=$(reviews "$copilot" COMMENTED | jq --arg body "$quota_notice$advice" '.[0].body=$body')
+  expect pending 'Copilot quota notice needs another reviewer' 'copilot credit/rate-limited'
+done
+for previous in APPROVED COMMENTED; do
+  fixture_reviews=$(reviews "$copilot" "$previous" COMMENTED | jq --arg body "$quota_notice" '.[1].body=$body')
+  expect success "Copilot quota notice preserves $previous"
+done
+fixture_reviews=$(reviews "$copilot" COMMENTED | jq '.[0].body="Copilot was unable to review this pull request due to an internal error."')
+expect pending 'Copilot service error cannot pass or establish throttling' 'Waiting for Copilot'
 fixture_reviews=$(reviews "$copilot" COMMENTED | jq '.[0].body="Usage limit reached"')
 fixture_coderabbit_comment='Rate limited by CodeRabbit'
 fixture_codex='{"commit_sha":"abc1234","status":"skipped"}' fixture_codex_notice='Not enough credits'
@@ -203,6 +227,17 @@ expect pending 'untrusted same-repo bot cannot use provenance'
 fixture_author='ottoops-agents[bot]'
 expect success 'first-party App can use provenance' 'passed via review-loop'
 fixture_author=author fixture_coderabbit_comment='' fixture_codex_notice='' fixture_reviews='[]'
+REVIEWER=codex
+fixture_extra_comments=$(jq -n --argjson review "$fixture_codex" \
+  '[{user:{login:"chatgpt-codex-connector[bot]"},created_at:"2025-12-31T00:00:00Z",updated_at:"2026-01-01T00:05:00Z",
+     body:"<!-- codex-review-state:v1 \({code_review:$review} | tojson) -->\nNot enough credits"}]')
+expect success 'edited current-head summary reports throttling' 'passed via review-loop'
+fixture_extra_comments=$(jq '.[0].body="Not enough credits"' <<<"$fixture_extra_comments")
+expect pending 'edited old notice without a commit cannot establish throttling'
+fixture_extra_comments=$(jq '.[0].created_at="2026-01-01T00:05:00Z"' <<<"$fixture_extra_comments")
+expect success 'new standalone Codex service notice counts' 'passed via review-loop'
+fixture_extra_comments='[]'
+REVIEWER=heydeer,coderabbit,codex,copilot
 fixture_codex=$codex_findings fixture_coderabbit=APPROVED
 expect failure 'unresolved Codex findings block a competing approval'
 fixture_extra_comments=$(jq -n --argjson review "$codex_stale" \

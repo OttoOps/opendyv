@@ -471,11 +471,16 @@ this fallback.
   which commit it reviewed. The gate uses the most recently updated summary
   for the head commit. A completed review passes when all findings are
   resolved. Unresolved findings block the commit. A failed or cancelled
-  attempt supplies no verdict. Comment `@codex review` to ask again.
+  attempt supplies no verdict. A service limit in an edited summary counts
+  for the commit that summary identifies. A separate notice must be at
+  least as recent as the commit and its latest summary. Comment
+  `@codex review` to ask again.
 - `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
   posts its review as `copilot-pull-request-reviewer[bot]`. A submitted comment
   review passes unless it reports a service limit or Copilot still requests
-  changes. Pending and dismissed reviews supply no pass.
+  changes. A standalone service notice leaves an earlier pass in place.
+  A review discussing rate limits still counts. Pending and dismissed
+  reviews supply no pass.
 
 To switch automatic reviews, turn them on for the new reviewer
 (`reviews.auto_review.enabled` in `.coderabbit.yaml`, Codex code review in the
