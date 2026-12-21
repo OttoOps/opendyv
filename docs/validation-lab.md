@@ -101,17 +101,19 @@ cases. A failed assertion names its harness. For a missing boundary,
 check the `kani::cover!` conditions in
 [`proofs.rs`](https://github.com/OttoOps/opendyv/blob/main/crates/opendyv-platform/src/window_tracking/proofs.rs).
 
-The Linux platform check runs these proofs for pull requests and merge
+The `window geometry proofs` job runs them for pull requests and merge
 groups changing the geometry, its proofs, the platform or workspace
 manifest, the lockfile, `lab/kani`, `lab/container`, the inputs of the
 Linux build image or the CI workflow. Pure release bumps skip them.
 Every push to `main` and every scheduled or manual CI run also checks
 them. See [ADR-0017](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0017-kani-window-geometry.md)
-for costs and limits.
+for costs and limits, and
+[ADR-0020](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0020-kani-ci-job.md)
+for the separate job.
 
 ## Continuous integration
 
-Both the Linux platform check and lab smoke run on standard `ubuntu-latest`
+The Linux platform check, window geometry proofs and lab smoke run on standard `ubuntu-latest`
 runners using the same Ubuntu 24.04 image. The GNOME lab smoke runs as its
 own job in the Ubuntu 26.10 GNOME image. To run a platform command locally
 in that environment, use e.g. `lab/container cargo test --workspace --locked`.
@@ -123,7 +125,7 @@ plus the runner UID and GID for D-Bus and bind mount ownership. A push
 builds missing tags. The Monday refresh and a manual CI run on `main`
 rebuild the image even when the inputs are unchanged, picking up Ubuntu
 and stable Rust updates. The `candidate-image` job stages a run-specific
-tag. Both checks must pull that exact digest and pass before `publish-image`
+tag. All three must pull that exact digest and pass before `publish-image`
 updates the shared tag. A failed pull or check leaves the prior tag in place.
 
 Pull requests and merge groups have read-only package access. If the tag
@@ -155,9 +157,9 @@ ordinary runner user.
   rather than a regular file. If any session fails, the job fails and
   uploads any kept `lab-cache/runs/opendyv-lab-smoke-*` directory as an
   artifact for debugging.
-- The required `check` aggregate job depends on both `platform` and
-  `lab-smoke`, so a failure in any session fails `check`, while
-  non-code pull requests and merge groups pass when both jobs are skipped.
+- The required `check` aggregate job depends on `platform`, `kani` and
+  `lab-smoke`, so a failure in any of them fails `check`, while
+  non-code pull requests and merge groups pass when all three are skipped.
 
 The `lab-smoke-gnome` job appears as `lab smoke GNOME (ubuntu-latest)`.
 It records GNOME coverage apart from the X11 and Sway sessions

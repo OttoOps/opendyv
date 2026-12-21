@@ -39,11 +39,13 @@ jobs:
         run: |
           if [ -z "$BASE" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "kani=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
           if python3 .github/scripts/is_release_bump.py "$BASE"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "kani=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(git diff --name-only --no-renames "$BASE" HEAD)
@@ -161,14 +163,6 @@ jobs:
       - name: Run workspace tests
         run: ${{ matrix.cargo || 'cargo' }} test --workspace --locked
 
-      - name: Prove window geometry with Kani
-        if: >-
-          runner.os == 'Linux' &&
-          (needs.changes.outputs.kani == 'true' || github.event_name == 'push' ||
-          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        timeout-minutes: 10
-        run: lab/container kani
-
       - name: Stream the disposable Windows desktop to the local mock peer
         if: runner.os == 'Windows'
         timeout-minutes: 5
@@ -184,6 +178,27 @@ jobs:
           path: ${{ matrix.bin }}
           if-no-files-found: error
           retention-days: 7
+
+  kani:
+    name: window geometry proofs
+    needs: [changes, candidate-image]
+    permissions:
+      contents: read
+      packages: read
+    if: "!cancelled() && !failure() && needs.changes.outputs.kani == 'true'"
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - *linux-image
+
+      - name: Prove window geometry with Kani
+        timeout-minutes: 10
+        run: lab/container kani
 
   lab-smoke:
     name: lab smoke (ubuntu-latest)
@@ -271,20 +286,26 @@ jobs:
 
   check:
     name: check
-    needs: [changes, platform, lab-smoke]
+    needs: [changes, platform, kani, lab-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every platform and lab smoke check passed, or the change needs none
+      - name: Every platform, proof and lab smoke check passed, or the change needs none
         env:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           PLATFORM: ${{ needs.platform.result }}
+          PROOFS: ${{ needs.changes.outputs.kani }}
+          KANI: ${{ needs.kani.result }}
           LAB_SMOKE: ${{ needs.lab-smoke.result }}
         run: |
           test "$CHANGES" = success
           case "$CODE/$PLATFORM/$LAB_SMOKE" in
             true/success/success|false/skipped/skipped) ;;
+            *) exit 1 ;;
+          esac
+          case "$PROOFS/$KANI" in
+            true/success|false/skipped) ;;
             *) exit 1 ;;
           esac
 
