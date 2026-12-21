@@ -3,6 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
+use crate::{input::InputDriver, wayland_portal::EisClient};
+#[cfg(target_os = "linux")]
+use enigo::{Axis, Coordinate, Direction};
+
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod bridge;
 #[cfg(target_os = "linux")]
@@ -60,6 +65,21 @@ impl GhostTarget {
     }
     pub fn eis_socket(&self) -> &Path {
         &self.eis
+    }
+
+    /// Opens a separate connection to this ghost's input bridge for the launcher.
+    #[cfg(target_os = "linux")]
+    pub fn open_user_input(&self, dry_run: bool) -> Result<GhostUserInput, PlatformError> {
+        if dry_run {
+            return Err(PlatformError::Ghost("user input is disabled during a dry run".into()));
+        }
+        let client = EisClient::connect_ghost(&self.eis, self.display.clone())?;
+        Ok(GhostUserInput { client: Some(client) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn open_user_input(&self, _: bool) -> Result<GhostUserInput, PlatformError> {
+        Err(unsupported())
     }
 
     /// The ghost desktop's private D-Bus session socket beside its Wayland socket.
@@ -150,6 +170,72 @@ pub struct WriterPause;
 pub struct GhostInput {
     #[cfg(target_os = "linux")]
     _bridge: bridge::EisBridge,
+}
+
+/// Input from a user driving the ghost preview. The bridge releases this client's
+/// holds on disconnect, including when the handle is dropped.
+pub struct GhostUserInput {
+    #[cfg(target_os = "linux")]
+    client: Option<EisClient>,
+}
+
+#[cfg(target_os = "linux")]
+impl GhostUserInput {
+    fn send(&mut self, action: impl FnOnce(&mut EisClient) -> Result<(), PlatformError>) -> Result<(), PlatformError> {
+        let client = self.client.as_mut().ok_or_else(|| PlatformError::Ghost("user input disconnected".into()))?;
+        action(client).inspect_err(|_| self.client = None)
+    }
+
+    /// Absolute coordinates in the ghost display's logical pixels.
+    pub fn pointer_to(&mut self, x: i32, y: i32) -> Result<(), PlatformError> {
+        self.send(|client| client.move_mouse(x, y, Coordinate::Abs))
+    }
+
+    pub fn button(&mut self, name: &str, pressed: bool) -> Result<(), PlatformError> {
+        let button = crate::input::parse_mouse_button(Some(name))?;
+        self.send(|client| client.button(button, if pressed { Direction::Press } else { Direction::Release }))
+    }
+
+    /// Wheel clicks, positive to the right and down.
+    pub fn scroll_discrete(&mut self, dx: i32, dy: i32) -> Result<(), PlatformError> {
+        if dx.unsigned_abs().max(dy.unsigned_abs()) > crate::input::MAX_SCROLL_TICKS as u32 {
+            return Err(PlatformError::Input("excessive scroll".into()));
+        }
+        self.send(|client| {
+            client.scroll(dy, Axis::Vertical)?;
+            client.scroll(dx, Axis::Horizontal)
+        })
+    }
+
+    /// Uses the same key names as the command executor. Send modifiers separately.
+    pub fn key(&mut self, name: &str, pressed: bool) -> Result<(), PlatformError> {
+        let key = crate::input::parse_key(name)?;
+        self.send(|client| client.key(key, if pressed { Direction::Press } else { Direction::Release }))
+    }
+
+    /// Waits for the bridge to process this client's releases before handing control back.
+    pub fn release_all(&mut self) -> Result<(), PlatformError> {
+        self.send(EisClient::release_ghost_input)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl GhostUserInput {
+    pub fn pointer_to(&mut self, _: i32, _: i32) -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
+    pub fn button(&mut self, _: &str, _: bool) -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
+    pub fn scroll_discrete(&mut self, _: i32, _: i32) -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
+    pub fn key(&mut self, _: &str, _: bool) -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
+    pub fn release_all(&mut self) -> Result<(), PlatformError> {
+        Err(unsupported())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -367,12 +453,16 @@ mod tests {
             DesktopCommandExecutor::new(config, Arc::default()).unwrap()
         };
         let dry = make(true);
+        assert!(matches!(target.open_user_input(true), Err(PlatformError::Ghost(_))));
         assert!(dry.execute("move", &command).await.ok);
         dry.shutdown().await.unwrap();
         drop(dry);
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         drop(listener);
         std::fs::remove_file(target.eis_socket()).unwrap();
+        assert!(
+            matches!(target.open_user_input(false), Err(PlatformError::Input(message)) if message.contains("ghost EIS connection failed"))
+        );
         let live = make(false);
         assert_eq!(live.backend(), InputBackendKind::LinuxGhost);
         let result = live.execute("move", &command).await;

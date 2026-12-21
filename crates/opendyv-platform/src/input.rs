@@ -39,7 +39,7 @@ use x11_pointer::X11PointerRoute;
 /// Standard pixels per discrete X11 mouse wheel detent (`WHEEL_DELTA` = 120 px).
 const PIXELS_PER_SCROLL_TICK: f64 = 120.0;
 /// Upper bound on wheel ticks emitted by a single scroll command.
-const MAX_SCROLL_TICKS: i32 = 100;
+pub(crate) const MAX_SCROLL_TICKS: i32 = 100;
 const TEXT_CHUNK_GRAPHEMES: usize = 8;
 /// How often an idle input worker checks whether the backend let go of keys that keep this
 /// terminal's signal keys off.
@@ -560,7 +560,7 @@ struct TrackedHeldInput {
     release_uncertain: bool,
 }
 
-fn is_modifier_key(key: Key) -> bool {
+pub(crate) fn is_modifier_key(key: Key) -> bool {
     matches!(
         key,
         Key::Shift
@@ -1285,10 +1285,7 @@ impl DesktopCommandExecutor {
                 let backend = if config.dry_run { InputBackendKind::DryRun } else { InputBackendKind::LinuxGhost };
                 let display = config.display.clone();
                 let factory: DriverFactory = Box::new(move |_| {
-                    let timeout = Duration::from_secs(5);
-                    let stream = crate::wayland_portal::connect_unix_stream_with_timeout(&ghost.eis, timeout)
-                        .map_err(|err| PlatformError::Input(format!("ghost EIS connection failed: {err}")))?;
-                    let client = crate::wayland_portal::EisClient::from_stream(stream, display, timeout)?;
+                    let client = crate::wayland_portal::EisClient::connect_ghost(&ghost.eis, display)?;
                     Ok((Box::new(client), CoordMode::WaylandLogical))
                 });
                 let discover = Arc::new(move || crate::display::ghost_displays(&ghost.wayland));
@@ -2779,7 +2776,7 @@ fn parse_hotkey_sequence(seq: &str) -> Result<Vec<Key>, PlatformError> {
     Ok(parts)
 }
 
-fn parse_mouse_button(name: Option<&str>) -> Result<Button, PlatformError> {
+pub(crate) fn parse_mouse_button(name: Option<&str>) -> Result<Button, PlatformError> {
     match name.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("left") => Ok(Button::Left),
         Some("right") => Ok(Button::Right),

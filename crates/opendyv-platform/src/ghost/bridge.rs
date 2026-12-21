@@ -233,7 +233,7 @@ impl VirtualInput {
             if ticks == 0 {
                 return Ok(());
             }
-            anyhow::ensure!(ticks.unsigned_abs() <= 100, "excessive scroll");
+            anyhow::ensure!(ticks.unsigned_abs() <= crate::input::MAX_SCROLL_TICKS as u32, "excessive scroll");
             let step = ticks.signum();
             for _ in 0..ticks.abs() {
                 let time = this.time();
@@ -889,6 +889,9 @@ impl BridgeWait for Timeout {
         bail!("timed out waiting for {what}")
     }
 }
+
+#[cfg(test)]
+mod user_input_tests;
 
 #[cfg(test)]
 mod tests {
