@@ -210,7 +210,7 @@ impl GhostUserInput {
     /// Uses the same key names as the command executor. Send modifiers separately.
     pub fn key(&mut self, name: &str, pressed: bool) -> Result<(), PlatformError> {
         let key = crate::input::parse_key(name)?;
-        self.send(|client| client.key(key, if pressed { Direction::Press } else { Direction::Release }))
+        self.send(|client| client.ghost_user_key(key, pressed))
     }
 
     /// Waits for the bridge to process this client's releases before handing control back.
