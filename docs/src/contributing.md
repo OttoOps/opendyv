@@ -1,9 +1,10 @@
 # Contributing
 
 Bug reports, fixes, tests, documentation, and platform improvements for Linux
-(Wayland and X11), Windows, and macOS are welcome. `opendyv` is an early-stage
-prototype, so CLI flags, crate APIs, and internal wire adapters may still
-change. Start with the
+(Wayland and X11), Windows, and macOS are welcome. See the
+[roadmap](https://github.com/OttoOps/opendyv#roadmap) for desktop coverage
+and outstanding checks. CLI flags, crate APIs and internal wire adapters can
+change during `0.x`. Start with the
 [contribution guide](https://github.com/OttoOps/opendyv/blob/main/.github/CONTRIBUTING.md).
 It covers the DCO signoff every commit carries (`git commit -s`), how pull
 requests merge with rebase, and what stays out of code, fixtures, and docs.
