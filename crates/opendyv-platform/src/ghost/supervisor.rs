@@ -109,6 +109,17 @@ pub(super) fn succeeds(command: &mut Command) -> bool {
     false
 }
 
+fn supervisor_command(dir: &Path, cmdline: &[u8]) -> bool {
+    let args: Vec<_> = cmdline.split(|byte| *byte == 0).collect();
+    let run = dir.join("run");
+    let (script, runtime, expected) = match args.as_slice() {
+        [_, script, runtime, b""] | [_, script, runtime, b"confined", b""] => (script, runtime, dir),
+        [.., b"--", b"/bin/sh", script, runtime, b"cow", b""] => (script, runtime, run.as_path()),
+        _ => return false,
+    };
+    *script == expected.join("supervisor.sh").as_os_str().as_bytes() && *runtime == expected.as_os_str().as_bytes()
+}
+
 impl Identity {
     fn terminate(&self, dir: &Path) -> Result<()> {
         if let Some(scope) = &self.scope {
@@ -119,11 +130,28 @@ impl Identity {
             }
         }
         let pid = self.pid;
-        if !signal(pid, |_, start| start == self.start, libc::SIGSTOP)? {
+        let Some((supervisor, _, _)) = pin(pid, |_, start| start == self.start)? else {
+            return Ok(());
+        };
+        let cmdline = match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        if !supervisor_command(dir, &cmdline) {
             return Ok(());
         }
+        send(&supervisor, libc::SIGSTOP)?;
         let until = Instant::now() + TIMEOUT;
         loop {
+            let Some((_, state, _)) = pin(pid, |_, start| start == self.start)? else {
+                return Ok(());
+            };
+            if state != b'T' {
+                ensure!(Instant::now() < until, "ghost supervisor did not stop");
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
             let mut live = false;
             for child in children.split_whitespace() {
@@ -135,8 +163,7 @@ impl Identity {
             ensure!(Instant::now() < until, "ghost descendants did not exit");
             std::thread::sleep(Duration::from_millis(5));
         }
-        signal(pid, |_, start| start == self.start, libc::SIGKILL)?;
-        Ok(())
+        send(&supervisor, libc::SIGKILL)
     }
 }
 
@@ -169,9 +196,15 @@ fn runtime_root(root: PathBuf) -> Result<PathBuf> {
     Ok(root.canonicalize()?)
 }
 
-fn reap(root: &Path) -> Result<File> {
+fn lock_root(root: &Path) -> Result<File> {
     let guard = File::open(root)?;
     guard.lock()?;
+    Ok(guard)
+}
+
+fn abandoned(root: &Path) -> Result<Vec<(PathBuf, File)>> {
+    let _guard = lock_root(root)?;
+    let mut stale = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || !entry.file_name().as_encoded_bytes().starts_with(b"ghost-") {
@@ -180,10 +213,16 @@ fn reap(root: &Path) -> Result<File> {
         let path = entry.path();
         let lock = File::open(&path)?;
         match lock.try_lock() {
-            Ok(()) => {}
+            Ok(()) => stale.push((path, lock)),
             Err(fs::TryLockError::WouldBlock) => continue,
             Err(err) => return Err(err.into()),
         }
+    }
+    Ok(stale)
+}
+
+fn reap(root: &Path) -> Result<()> {
+    for (path, _lock) in abandoned(root)? {
         match fs::read(path.join("apps")) {
             Ok(apps) => {
                 let apps = PathBuf::from(std::ffi::OsString::from_vec(apps));
@@ -198,17 +237,19 @@ fn reap(root: &Path) -> Result<File> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
+        let _guard = lock_root(root)?;
         home::remove_runtime(&path)?;
     }
-    Ok(guard)
+    Ok(())
 }
 
 pub(super) fn reap_stale() -> Result<()> {
-    reap(&runtime_root(runtime_path()?)?).map(drop)
+    reap(&runtime_root(runtime_path()?)?)
 }
 
 fn reserve(root: &Path) -> Result<(PathBuf, File)> {
-    let _guard = reap(root)?;
+    reap(root)?;
+    let _guard = lock_root(root)?;
     let dir = tempfile::Builder::new()
         .prefix("ghost-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -594,8 +635,7 @@ impl Supervisor {
             return Ok(());
         }
         self.quiesce()?;
-        let guard = File::open(self.dir.parent().unwrap())?;
-        guard.lock()?;
+        let _guard = lock_root(self.dir.parent().unwrap())?;
         home::remove_runtime(&self.dir)?;
         self.stopped = true;
         Ok(())
@@ -712,6 +752,58 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
     }
 
     #[test]
+    fn supervisor_commands_belong_only_to_their_own_ghost() {
+        let shared = b"/bin/sh\0/a/supervisor.sh\0/a\0";
+        let confined = b"/bin/sh\0/a/supervisor.sh\0/a\0confined\0";
+        let cow = b"bwrap\0--unshare-pid\0--\0/bin/sh\0/a/run/supervisor.sh\0/a/run\0cow\0";
+        for command in [shared.as_slice(), confined, cow] {
+            assert!(supervisor_command(Path::new("/a"), command));
+            assert!(!supervisor_command(Path::new("/b"), command));
+        }
+    }
+
+    #[test]
+    fn concurrent_reservations_and_reapers_skip_live_and_claimed_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (live, _live) = reserve(root).unwrap();
+        let stale = root.join("ghost-stale");
+        fs::create_dir(&stale).unwrap();
+        let claimed = abandoned(root).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].0, stale);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let (dir, _lock) = reserve(root).unwrap();
+                    barrier.wait();
+                    reap(root).unwrap();
+                    assert!(dir.exists() && live.exists() && stale.exists());
+                });
+            }
+        });
+        drop(claimed);
+        reap(root).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert!(live.exists());
+    }
+
+    fn ghost_processes(dir: &Path) -> Vec<u32> {
+        let owner: Identity = serde_json::from_slice(&fs::read(dir.join("owner.json")).unwrap()).unwrap();
+        let pid = owner.pid;
+        let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        let mut pids = vec![pid];
+        pids.extend(children.split_whitespace().map(|s| s.parse::<u32>().unwrap()));
+        assert!(pids.len() >= 3, "missing ghost bus or compositor");
+        pids
+    }
+
+    fn alive(pid: u32) -> bool {
+        process(pid).is_ok_and(|(_, _, zombie)| !zombie)
+    }
+
+    #[test]
     fn launch_isolation_drop_and_recovery_after_sigkill() {
         if crate::probe_ghost_readiness().check.status != ReadinessStatus::Ready
             || crate::ydotool::find_executable_on_path("setsid").is_none()
@@ -753,13 +845,29 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
             let old = PathBuf::from(fs::read_to_string(dir.join("runtime")).unwrap());
             let detached = fs::read_to_string(dir.join("detached")).unwrap().trim().parse().unwrap();
             if crash {
-                let owner = serde_json::from_slice::<Identity>(&fs::read(old.join("owner.json")).unwrap()).unwrap();
-                assert!(process(detached).is_ok());
+                let siblings = [480, 512].map(|width| GhostDesktop::start(width, 320, false).unwrap());
+                let survivors = siblings.each_ref().map(|ghost| ghost_processes(ghost.runtime_dir()));
+                let abandoned = ghost_processes(&old);
+                assert!(alive(detached));
                 child.kill().unwrap();
                 child.wait().unwrap();
-                let next = GhostDesktop::start(480, 320, true).unwrap();
-                assert_ne!(old, next.runtime_dir());
-                wait_until(|| !process(owner.pid).is_ok_and(|(_, _, zombie)| !zombie));
+                std::thread::scope(|scope| {
+                    scope.spawn(|| GhostDesktop::reap_stale().unwrap());
+                    let next = GhostDesktop::start(480, 320, true).unwrap();
+                    assert_ne!(old, next.runtime_dir());
+                    next.stop().unwrap();
+                });
+                wait_until(|| !old.exists() && !abandoned.iter().copied().any(alive));
+                for (ghost, pids) in siblings.into_iter().zip(survivors) {
+                    let runtime = ghost.runtime_dir().to_owned();
+                    assert!(pids.iter().copied().all(alive));
+                    assert!(ghost.target().eis_socket().exists());
+                    let mut capture = ghost.target().open_capture(640, 15, Default::default()).unwrap();
+                    assert_eq!(capture.capture_and_encode().unwrap().width, ghost.target().display().width);
+                    ghost.stop().unwrap();
+                    assert!(!runtime.exists());
+                    wait_until(|| !pids.iter().copied().any(alive));
+                }
             } else {
                 assert!(child.wait().unwrap().success());
             }
@@ -806,11 +914,16 @@ setsid -f sh -c 'echo "$$" > "$OPENDYV_GHOST_TEST_DIR/detached"; exec sleep 60'
         let mut unrelated = Command::new("sleep").arg("10").spawn().unwrap();
         let fake = Identity { pid: unrelated.id(), start: 0, scope: None };
         fs::write(stale.join("owner.json"), serde_json::to_vec(&fake).unwrap()).unwrap();
+        let copied = root.path().join("ghost-copied");
+        fs::create_dir(&copied).unwrap();
+        let wrong_dir = Identity { start: process(unrelated.id()).unwrap().1, ..fake };
+        fs::write(copied.join("owner.json"), serde_json::to_vec(&wrong_dir).unwrap()).unwrap();
         let (_new, _guard2) = reserve(root.path()).unwrap();
         assert!(unrelated.try_wait().unwrap().is_none());
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
         assert!(live.exists());
         assert!(!stale.exists());
+        assert!(!copied.exists());
     }
 }
