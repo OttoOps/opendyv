@@ -7,7 +7,7 @@ runner=$(mktemp -d)
 trap 'rm -rf "$tmp" "$runner"' EXIT
 cd "$tmp"
 mkdir lab .cargo-lane
-cp "$root"/lab/{ci-image,container,Containerfile,install-deps.sh} lab/
+cp "$root"/lab/{ci-image,container,Containerfile,Containerfile.gnome,install-deps.sh} lab/
 cp "$root"/.cargo-lane/golden-setup.sh .cargo-lane/
 
 export PATH="$tmp:$PATH" CONTAINER_ENGINE=docker GITHUB_WORKSPACE="$tmp" GITHUB_ENV="$tmp/env"
@@ -24,7 +24,7 @@ case "$1" in
     if [[ $3 == create ]]; then
       echo "$6" > tag
       echo "$7" > source
-    elif [[ ${!#} == *:candidate-* ]]; then
+    elif [[ ${!#} == *candidate-* ]]; then
       printf 'sha256:%064d' 1
     else
       [[ ${HIT:-} == yes ]]
@@ -34,6 +34,8 @@ case "$1" in
   build)
     while [[ $1 != --iidfile ]]; do shift; done
     echo sha256:local > "$2"
+    while [[ $1 != --file ]]; do shift; done
+    basename "$2" > containerfile
     [[ -z ${FAIL_BUILD:-} ]]
     ;;
   push) echo "$2" > tag ;;
@@ -47,7 +49,7 @@ run_image() {
   : > calls
   : > "$GITHUB_ENV"
   : > "$GITHUB_OUTPUT"
-  lab/ci-image "$1" > output
+  lab/ci-image $1 > output
   [[ $(paste -sd ' ' calls) == "$2" ]]
 }
 
@@ -81,6 +83,26 @@ for file in lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh; d
   [[ $(<tag) != "$original" ]]
   cp "$root/$file" "$file"
 done
+HIT=yes run_image 'prepare gnome' 'login pull image'
+grep -qx OPENDYV_LAB_GNOME_IMAGE_ID=sha256:remote env
+grep -qx "CARGO_HOME=$RUNNER_TEMP/lab-cargo" env
+if grep -q '^OPENDYV_LAB_IMAGE_ID=' env; then exit 1; fi
+gnome=$(<tag)
+[[ $gnome == ghcr.io/owner/project-lab:gnome-* ]]
+run_image 'prepare gnome' 'login pull build'
+[[ $(<containerfile) == Containerfile.gnome ]]
+HIT=yes run_image 'stage gnome' 'login buildx'
+run_image 'stage gnome' 'login buildx build push buildx'
+[[ $(<tag) == ghcr.io/owner/project-lab:gnome-candidate-42-1 && $(<containerfile) == Containerfile.gnome ]]
+CANDIDATE_DIGEST=$digest run_image 'publish gnome' 'login buildx'
+[[ $(<tag) == "$gnome" && $(<source) == "ghcr.io/owner/project-lab@$digest" ]]
+echo >> lab/Containerfile.gnome
+run_image 'prepare gnome' 'login pull build'
+[[ $(<tag) != "$gnome" ]]
+run_image prepare 'login pull build'
+[[ $(<tag) == "$original" && $(<containerfile) == Containerfile ]]
+cp "$root/lab/Containerfile.gnome" lab/Containerfile.gnome
+if lab/ci-image prepare other; then exit 1; fi
 : > calls
 if FAIL_BUILD=yes lab/ci-image stage; then exit 1; fi
 if grep -qx push calls; then exit 1; fi

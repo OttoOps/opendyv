@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-inputs=(lab/Containerfile lab/install-deps.sh .cargo-lane/golden-setup.sh)
+flavor=${2:-}
+case "$flavor" in
+  "") containerfile=lab/Containerfile; prefix=; variable=OPENDYV_LAB_IMAGE ;;
+  gnome) containerfile=lab/Containerfile.gnome; prefix=gnome-; variable=OPENDYV_LAB_GNOME_IMAGE ;;
+  *) exit 2 ;;
+esac
+inputs=("$containerfile" lab/install-deps.sh .cargo-lane/golden-setup.sh)
 hash=$(sha256sum "${inputs[@]}" | sha256sum | cut -d' ' -f1)
 repo="ghcr.io/${GITHUB_REPOSITORY,,}-lab"
-stable="$repo:$hash-$(id -u)-$(id -g)"
+stable="$repo:$prefix$hash-$(id -u)-$(id -g)"
 
 DOCKER_CONFIG=$(mktemp -d)
 export DOCKER_CONFIG
@@ -21,8 +27,8 @@ case "$1" in
       echo "Already published $stable"
       exit 0
     fi
-    candidate="$repo:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-    OPENDYV_LAB_IMAGE=$candidate lab/container build
+    candidate="$repo:${prefix}candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    env "$variable=$candidate" lab/container build "$flavor"
     docker push "$candidate"
     digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$candidate")
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -43,10 +49,10 @@ case "$1" in
       exit 1
     else
       echo "::warning::Building $stable locally because it could not be pulled"
-      image_id=$(lab/container build)
+      image_id=$(lab/container build "$flavor")
     fi
     {
-      echo "OPENDYV_LAB_IMAGE_ID=$image_id"
+      echo "${variable}_ID=$image_id"
       echo "OPENDYV_LAB_CACHE=$GITHUB_WORKSPACE/lab-cache"
       echo "OPENDYV_LAB_CARGO_HOME=${RUNNER_TEMP:?}/lab-cargo"
       echo "CARGO_HOME=$RUNNER_TEMP/lab-cargo"

@@ -113,6 +113,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: lab/ci-image stage
 
+  candidate-image-gnome:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stage the GNOME lab image
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: lab/ci-image stage gnome
+
   platform:
     name: check (${{ matrix.os }})
     needs: [changes, candidate-image]
@@ -252,8 +272,11 @@ jobs:
 
   lab-smoke-gnome:
     name: lab smoke GNOME (ubuntu-latest)
-    needs: [changes]
-    if: "!cancelled() && needs.changes.outputs.code == 'true'"
+    needs: [changes, candidate-image-gnome]
+    permissions:
+      contents: read
+      packages: read
+    if: "!cancelled() && !failure() && needs.changes.outputs.code == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -265,18 +288,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the GNOME lab image
-        run: |
-          image_id=$(lab/container build gnome)
-          {
-            echo "OPENDYV_LAB_GNOME_IMAGE_ID=$image_id"
-            echo "OPENDYV_LAB_CACHE=$GITHUB_WORKSPACE/lab-cache"
-            echo "OPENDYV_LAB_CARGO_HOME=${RUNNER_TEMP:?}/lab-cargo"
-          } >> "$GITHUB_ENV"
+      - name: Prepare the GNOME lab image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate-image-gnome.outputs.digest }}
+        run: lab/ci-image prepare gnome
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ hashFiles('lab/Containerfile.gnome', 'lab/install-deps.sh', '.cargo-lane/golden-setup.sh') }}
+          env-vars: OPENDYV_LAB_GNOME_IMAGE_ID
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
           workspaces: . -> lab-cache/target-gnome
 
@@ -333,3 +353,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ needs.candidate-image.outputs.digest }}
         run: lab/ci-image publish
+
+  publish-image-gnome:
+    needs: [candidate-image-gnome, lab-smoke-gnome]
+    if: needs.candidate-image-gnome.outputs.digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Promote the tested GNOME lab image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_DIGEST: ${{ needs.candidate-image-gnome.outputs.digest }}
+        run: lab/ci-image publish gnome
