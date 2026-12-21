@@ -8,14 +8,15 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use clap::ValueEnum;
 use opendyv_lab::fiducial::{Channel, Pattern};
 use opendyv_lab::mock::{MockPeer, MockServer};
-use opendyv_lab::record::{Event, Record};
+use opendyv_lab::record::{Event, Modifiers, Record};
 use opendyv_protocol::{CommandBody, CommandKind, VIDEO_TRACK_ID};
+use webrtc::peer_connection::RTCPeerConnectionState;
 
 use super::{LiveSession, expect_closed, ready, results_complete, with_mocks};
 use crate::capture::{compare, compare_cells_tolerant};
@@ -90,9 +91,8 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         check_live(supervisor, &root, &ghosts, &outer_children)?;
         for ghost in &mut ghosts {
             send_lab_marker(&ghost.barrier, 0)?;
-            ghost
-                .log
-                .wait(supervisor, wait, "ghost input baseline", |event| matches!(event, Event::Marker { id: 0 }))?;
+            check_startup(supervisor, &mut ghost.log, wait)
+                .with_context(|| format!("{} input baseline", ghost.name))?;
         }
         resources::measure(supervisor, &ghosts, context.say)?;
         for i in 0..ghosts.len() {
@@ -118,6 +118,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         check_outer(supervisor, "killed")?;
         ghosts.push(start(supervisor, 3)?);
         victim.wait_gone(supervisor)?;
+        let packets = victim.session.peer.observation().video[0].rtp_packets;
         check_live(supervisor, &root, &ghosts, &outer_children)?;
         ghosts.last_mut().unwrap().dry_run(supervisor)?;
         barriers(supervisor, &mut ghosts)?;
@@ -132,6 +133,7 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         restart.stop(supervisor)?;
         restart.wait_gone(supervisor)?;
         (context.say)("dry-run: zero ghost EIS connections and zero input events");
+        victim.verify_disconnect(supervisor, packets)?;
         check_live(supervisor, &root, &ghosts, &outer_children)?;
         check_outer(supervisor, "recovered")?;
         (context.say)("SIGKILL recovery: stale ghost gone, both siblings still streaming and accepting isolated input");
@@ -195,6 +197,24 @@ fn check_live(supervisor: &mut Supervisor, root: &Path, ghosts: &[Ghost], outer:
         ensure!(resources::process_tree(ghost.pid)? == ghost.pids, "{} process tree changed", ghost.name);
         ghost.fresh_frame(supervisor, after)?;
     }
+    Ok(())
+}
+
+fn check_startup(supervisor: &mut Supervisor, log: &mut LogTail, wait: Duration) -> Result<()> {
+    let mut entered = false;
+    let mut modifiers = false;
+    let record = log.wait(supervisor, wait, "ghost input baseline", |event| {
+        match event {
+            Event::Presented { .. } => {}
+            Event::Modifiers(Modifiers { shift: false, ctrl: false, alt: false, super_key: false }) if !modifiers => {
+                modifiers = true
+            }
+            Event::Enter { x: 100.0, y: 100.0 } if !entered => entered = true,
+            _ => return true,
+        }
+        false
+    })?;
+    ensure!(matches!(record.event, Event::Marker { id: 0 }), "unexpected startup input: {:?}", record.event);
     Ok(())
 }
 
@@ -275,8 +295,8 @@ impl<'a> Ghost<'a> {
         } else {
             None
         };
-        let mut log = LogTail::new(&log_path);
-        expect::presented(supervisor, &mut log, wait, (WIDTH, HEIGHT))?;
+        expect::presented(supervisor, &mut LogTail::new(&log_path), wait, (WIDTH, HEIGHT))?;
+        let log = LogTail::new(&log_path);
         ensure!(dir.join("eis").symlink_metadata()?.file_type().is_socket(), "missing ghost EIS socket");
         supervisor
             .wait_for(wait, "ghost DataChannel", |_, _| Ok(session.peer.observation().channel_opened.then_some(())))?;
@@ -336,6 +356,24 @@ impl<'a> Ghost<'a> {
         Ok(())
     }
 
+    fn verify_disconnect(&self, supervisor: &mut Supervisor, packets: usize) -> Result<()> {
+        use RTCPeerConnectionState::{Closed, Disconnected, Failed};
+
+        let peer = self.session.peer;
+        supervisor.wait_for(self.session.wait, "killed ghost to disconnect", |_, _| {
+            let state = peer.observation().connection_state;
+            Ok(matches!(state, Some(Disconnected | Failed | Closed)).then_some(()))
+        })?;
+        self.session.runtime.block_on(async { tokio::time::timeout(self.session.wait, peer.shutdown()).await })?;
+        let seen = peer.observation();
+        ensure!(
+            seen.video[0].closed && seen.video[0].rtp_packets == packets,
+            "{} still streamed after recovery",
+            self.name
+        );
+        Ok(())
+    }
+
     fn wait_gone(&self, supervisor: &mut Supervisor) -> Result<()> {
         supervisor.wait_for(self.session.wait, &format!("{} cleanup", self.name), |_, _| {
             for pid in &self.pids {
@@ -345,5 +383,28 @@ impl<'a> Ghost<'a> {
             }
             Ok((!self.dir.try_exists()?).then_some(()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_rejects_input_even_before_the_first_frame() {
+        let dir = crate::TestDir::new();
+        let path = dir.join("startup.jsonl");
+        let mut supervisor = Supervisor::new(&dir, Default::default()).unwrap();
+        let mut check = |events: Vec<Event>| {
+            let records: String = events.into_iter().map(|event| Record { t_us: 0, event }.to_line()).collect();
+            fs::write(&path, records).unwrap();
+            check_startup(&mut supervisor, &mut LogTail::new(&path), Duration::from_secs(1))
+        };
+        let frame = Event::Presented { width: WIDTH, height: HEIGHT, scale: 1.0 };
+        let baseline = Event::Marker { id: 0 };
+        let motion = Event::Motion { x: 320.0, y: 240.0 };
+        check(vec![frame.clone(), Event::Enter { x: 100.0, y: 100.0 }, baseline.clone()]).unwrap();
+        assert!(check(vec![motion.clone(), frame.clone(), baseline.clone()]).is_err());
+        assert!(check(vec![frame, motion, baseline]).is_err());
     }
 }
