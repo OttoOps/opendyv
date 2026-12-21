@@ -55,14 +55,15 @@ fn write_summary(
     if show_paths {
         for change in changes {
             let raw = change.path.to_string_lossy();
+            let displayed = format!("{:?}", change.path);
             if [creds.access_token.as_str(), creds.account_id.as_deref().unwrap_or_default()]
                 .iter()
-                .any(|secret| !secret.is_empty() && raw.contains(secret))
+                .any(|secret| !secret.is_empty() && (raw.contains(secret) || displayed.contains(secret)))
             {
                 return Err(io::Error::other("Discarded changes because a path contains session credentials"));
             }
             let suffix = if change.directory { " (directory)" } else { "" };
-            writeln!(out, "  {:?} {:?}{suffix}", change.kind, change.path)?;
+            writeln!(out, "  {:?} {displayed}{suffix}", change.kind)?;
         }
     }
     out.flush()
@@ -104,16 +105,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_credential_in_a_path_stops_review_before_terminal_escaping() {
+    fn credentials_in_raw_or_escaped_paths_stop_review() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let creds = Credentials {
-            access_token: r"synthetic\value".into(),
-            account_id: Some("synthetic-account".into()),
-            source: AuthSource::EnvVar,
-        };
-        for path in [OsString::from(r"notes/synthetic\value"), OsString::from_vec(b"\xffsynthetic-account".to_vec())] {
+        for (token, path) in [
+            (r"synthetic\value", OsString::from(r"notes/synthetic\value")),
+            (r"synthetic\\value", OsString::from(r"notes/synthetic\value")),
+            ("synthetic-token", OsString::from_vec(b"\xffsynthetic-account".to_vec())),
+        ] {
+            let creds = Credentials {
+                access_token: token.into(),
+                account_id: Some("synthetic-account".into()),
+                source: AuthSource::EnvVar,
+            };
             let change = GhostHomeChange { path: path.into(), kind: GhostHomeChangeKind::Added, directory: false };
             let mut output = Vec::new();
             assert!(write_summary(&mut output, &[change], &creds, true).is_err());
