@@ -75,6 +75,45 @@ fn physical_keys_keep_modifiers_separate_and_never_paste_host_text() {
     ));
 }
 
+#[test]
+fn linux_physical_keys_preserve_super_until_both_sides_release() {
+    let mut held = Held::default();
+    let target = GhostPreviewTarget { canvas: Rect::EVERYTHING, display: Vec2::ZERO };
+    let mut sent = vec![];
+    for (key, pressed) in [
+        (Key::SuperLeft, true),
+        (Key::SuperRight, true),
+        (Key::SuperLeft, false),
+        (Key::A, true),
+        (Key::A, false),
+        (Key::SuperRight, false),
+        (Key::CapsLock, true),
+        (Key::CapsLock, false),
+        (Key::PrintScreen, true),
+        (Key::PrintScreen, false),
+        (Key::Menu, true),
+        (Key::Menu, false),
+    ] {
+        let event = Event::Key { key, physical_key: Some(key), modifiers: Modifiers::NONE, pressed, repeat: false };
+        held.translate(event, target, &mut sent);
+    }
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            Input::Key("super", true),
+            Input::Key("A", true),
+            Input::Key("A", false),
+            Input::Key("super", false),
+            Input::Key("CapsLock", true),
+            Input::Key("CapsLock", false),
+            Input::Key("PrintScreen", true),
+            Input::Key("PrintScreen", false),
+            Input::Key("Menu", true),
+            Input::Key("Menu", false)
+        ]
+    ));
+}
+
 #[cfg(target_os = "linux")]
 mod live {
     use super::*;

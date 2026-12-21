@@ -13,6 +13,7 @@ pub(super) struct Takeover {
 struct Held {
     pointer: Option<Pos2>,
     buttons: [bool; 3],
+    super_keys: [bool; 2],
     modifiers: Modifiers,
     wheel: Vec2,
 }
@@ -145,7 +146,6 @@ impl Held {
             ("shift", self.modifiers.shift, next.shift),
             ("ctrl", self.modifiers.ctrl, next.ctrl),
             ("alt", self.modifiers.alt, next.alt),
-            ("super", self.modifiers.mac_cmd, next.mac_cmd),
         ] {
             if old != new {
                 batch.push(Input::Key(name, new));
@@ -208,8 +208,15 @@ impl Held {
             }
             Event::ModifiersChanged(modifiers) => self.modifiers(modifiers, batch),
             Event::Key { key, physical_key, pressed, repeat: false, modifiers } => {
-                if let Some(name) = key_name(physical_key.unwrap_or(key)) {
-                    self.modifiers(modifiers, batch);
+                let key = physical_key.unwrap_or(key);
+                self.modifiers(modifiers, batch);
+                if matches!(key, Key::SuperLeft | Key::SuperRight) {
+                    let was_down = self.super_keys.contains(&true);
+                    self.super_keys[usize::from(key == Key::SuperRight)] = pressed;
+                    if self.super_keys.contains(&true) != was_down {
+                        batch.push(Input::Key("super", pressed));
+                    }
+                } else if let Some(name) = key_name(key) {
                     batch.push(Input::Key(name, pressed));
                 }
             }
@@ -246,6 +253,9 @@ fn key_name(key: Key) -> Option<&'static str> {
         | Key::PageDown
         | Key::Home
         | Key::End
+        | Key::CapsLock
+        | Key::PrintScreen
+        | Key::Menu
         | Key::F1
         | Key::F2
         | Key::F3
