@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, ValueEnum};
-use opendyv_lab::fiducial::Pattern;
+use opendyv_lab::fiducial::{Channel, Pattern};
 use opendyv_lab::privacy_check::MAGENTA;
 use opendyv_lab::record::{self, Event, Modifiers, Record, WheelButtons};
 use softbuffer::{Context, Surface};
@@ -36,6 +36,10 @@ struct Args {
 
     #[arg(long, help = "Invert the fiducial colors to distinguish a second desktop")]
     invert: bool,
+
+    #[arg(long, value_enum, conflicts_with_all = ["invert", "decoy"], help = "Invert one fiducial color channel")]
+    #[cfg_attr(target_os = "linux", arg(conflicts_with_all = ["notes", "orders", "terminal", "a11y_password_rect"]))]
+    flip_channel: Option<Channel>,
 
     #[arg(long, help = "Open a 1280x720 window instead of going fullscreen")]
     windowed: bool,
@@ -159,6 +163,7 @@ struct Lab {
     a11y_password: Option<a11y_password::A11yPasswordServer>,
     exit_code: Option<i32>,
     invert: bool,
+    flip_channel: Option<Channel>,
     decoy: bool,
     windowed: bool,
     title: String,
@@ -205,6 +210,7 @@ impl Lab {
             a11y_password: None,
             exit_code: None,
             invert: args.invert,
+            flip_channel: args.flip_channel,
             decoy: args.decoy,
             #[cfg(target_os = "linux")]
             windowed: args.windowed || args.decoy || args.terminal,
@@ -351,7 +357,9 @@ impl Lab {
                 let pattern = Pattern::new(size.width, size.height);
                 match pattern {
                     Some(pattern) if self.invert => pattern.inverted().fill_xrgb(&mut buffer),
-                    Some(pattern) => pattern.fill_xrgb(&mut buffer),
+                    Some(pattern) => {
+                        self.flip_channel.map_or(pattern, |c| pattern.flip_channel(c)).fill_xrgb(&mut buffer)
+                    }
                     None => buffer.fill(0),
                 }
                 #[cfg(target_os = "linux")]

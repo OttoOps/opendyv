@@ -1139,6 +1139,7 @@ mod tests {
             keyframes: 1,
             dimensions: Some((640, 360)),
             rgb: None,
+            latest_frame_first_rtp_at: None,
             mean_luma: Some(100.0),
             error_count: 0,
             errors: Vec::new(),

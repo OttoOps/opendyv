@@ -91,25 +91,42 @@ impl Bounds {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Channel {
+    Red,
+    Green,
+    Blue,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pattern {
-    inverted: bool,
+    mask: Rgb,
     width: u32,
     height: u32,
 }
 
 impl Pattern {
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        (width >= COLUMNS && height >= ROWS).then_some(Self { width, height, inverted: false })
+        (width >= COLUMNS && height >= ROWS).then_some(Self { width, height, mask: Rgb::BLACK })
     }
 
     pub fn inverted(self) -> Self {
-        Self { inverted: !self.inverted, ..self }
+        Self { mask: Rgb::new(!self.mask.r, !self.mask.g, !self.mask.b), ..self }
+    }
+
+    pub fn flip_channel(mut self, channel: Channel) -> Self {
+        let value = match channel {
+            Channel::Red => &mut self.mask.r,
+            Channel::Green => &mut self.mask.g,
+            Channel::Blue => &mut self.mask.b,
+        };
+        *value = !*value;
+        self
     }
 
     pub fn cell_color(&self, cell: Cell) -> Rgb {
         let rgb = cell_color(cell);
-        if self.inverted { Rgb::new(!rgb.r, !rgb.g, !rgb.b) } else { rgb }
+        Rgb::new(rgb.r ^ self.mask.r, rgb.g ^ self.mask.g, rgb.b ^ self.mask.b)
     }
 
     pub fn width(&self) -> u32 {

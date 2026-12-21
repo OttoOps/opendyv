@@ -64,6 +64,7 @@ pub struct VideoObservation {
     /// Width and height of the newest decoded frame.
     pub dimensions: Option<(usize, usize)>,
     pub rgb: Option<Arc<Frame>>,
+    pub latest_frame_first_rtp_at: Option<Instant>,
     /// Mean luma (Y) over the visible area of the newest decoded frame.
     pub mean_luma: Option<f64>,
     /// Every depacketizing or decoding failure, including the ones past `errors`.
@@ -217,6 +218,7 @@ fn decode_units(mut queued: mpsc::Receiver<TimedAccessUnit>, report: &Report, ch
             Ok((frame, error)) => {
                 report.update(|v| {
                     v.frames += 1;
+                    v.latest_frame_first_rtp_at = Some(first_rtp_at);
                     if let Some(error) = error {
                         v.record_error(format!("frame {}: {error:#}", v.frames));
                     }

@@ -347,13 +347,26 @@ mod tests {
     }
 
     #[test]
-    fn every_outer_cell_fails_the_ghost_video_check() {
-        let ghost = Pattern::new(64, 40).unwrap();
-        let outer = ghost.inverted();
-        let frame = Frame::new(64, 40, pattern_pixels(&outer)).unwrap();
-        let comparison = compare_cells_tolerant(&frame, &ghost, crate::H264_CELL_TOLERANCE).unwrap();
-        assert_eq!(comparison.mismatched, COLUMNS * ROWS);
-        assert!(compare_cells_tolerant(&frame, &outer, crate::H264_CELL_TOLERANCE).unwrap().matches());
+    fn every_cell_distinguishes_each_ghost_from_its_siblings_and_the_outer_desktop() {
+        use opendyv_lab::fiducial::Channel;
+
+        let base = Pattern::new(64, 40).unwrap();
+        let patterns = [
+            base,
+            base.inverted(),
+            base.flip_channel(Channel::Red),
+            base.flip_channel(Channel::Green),
+            base.flip_channel(Channel::Blue),
+        ];
+        for (i, pattern) in patterns.iter().enumerate() {
+            let mut pixels = vec![0; 64 * 40];
+            pattern.fill_xrgb(&mut pixels);
+            let frame = Frame::new(64, 40, pixels.into_iter().map(Rgb::from_xrgb).collect()).unwrap();
+            for (j, expected) in patterns.iter().enumerate() {
+                let comparison = compare_cells_tolerant(&frame, expected, crate::H264_CELL_TOLERANCE).unwrap();
+                assert_eq!(comparison.mismatched, if i == j { 0 } else { COLUMNS * ROWS }, "{i} vs {j}");
+            }
+        }
     }
 
     #[test]
