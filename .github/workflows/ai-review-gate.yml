@@ -140,7 +140,10 @@ jobs:
             post success "Skipped by /ai-review skip from @$skip_by"
             exit 0
           fi
-          if [[ $author == "ottoops-release-bot[bot]" ]]; then post success "Release PR: no AI review needed"; exit 0; fi
+          case $author in
+            "ottoops-release-bot[bot]") post success "Release PR: no AI review needed"; exit 0 ;;
+            "dependabot[bot]") post success "Dependabot PR: no AI review needed"; exit 0 ;;
+          esac
 
           is_credit_or_rate_limited() {
             grep -Eiq '(not enough credits|out of credits|insufficient credits|credit limit|usage limit|quota|rate[- ]?limit|too many requests|throttl)' <<<"$1"

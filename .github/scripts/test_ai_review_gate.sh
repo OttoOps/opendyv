@@ -276,6 +276,10 @@ fixture_codex='' fixture_rabbit_check='{"conclusion":"failure","output":{"title"
 expect failure 'failed CodeRabbit check blocks approval'
 fixture_author='ottoops-release-bot[bot]'
 expect success 'release bot is exempt' 'Release PR'
+fixture_author='dependabot[bot]'
+expect success 'Dependabot is exempt' 'Dependabot PR'
+fixture_author=dependabot
+expect failure 'a user named like Dependabot is not exempt'
 fixture_author=author fixture_rabbit_check='{"conclusion":"success"}' fixture_coderabbit=''
 expect pending 'CodeRabbit check success alone is not approval'
 fixture_rabbit_check='{"conclusion":"skipped","output":{"title":"Rate limit exceeded"}}'
