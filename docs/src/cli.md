@@ -847,8 +847,8 @@ are changes, type `y` followed by a space and the code on your terminal
 to apply **all** of them, including deletions. Press Enter to discard.
 A wrong reply, end of input or Ctrl-C at the prompt also discards the edits.
 If either stdin or stdout is redirected, opendyv prints counts only and
-discards the edits. It also discards them without a prompt if you type
-`/quit`, press Ctrl-C during the session or the session fails.
+discards the edits. If you end the session with `/quit`, `/exit` or Ctrl-C,
+or if the session fails, opendyv discards the edits without a prompt.
 
 #### Engine discovery
 
