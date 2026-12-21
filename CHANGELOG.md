@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0](https://github.com/OttoOps/opendyv/compare/v0.41.0...v0.42.0) - 2026-12-21
+
+### Added
+
+- *(app)* review ghost home edits on exit
+- *(app)* add ghost preview takeover
+- *(app)* run ghost sessions concurrently
+- add copy-on-write ghost homes (ADR-0018)
+- *(platform)* add ghost desktop user input
+
+### Fixed
+
+- *(app)* bound session stack use on Windows
+- *(app)* block masked ghost pointer targets
+- *(platform)* isolate concurrent ghost recovery
+- *(platform)* sync ghost keyboard modifiers
+
+### Other
+
+- prove window rectangle geometry with Kani
+
 ## [0.41.0](https://github.com/OttoOps/opendyv/compare/v0.40.0...v0.41.0) - 2026-12-18
 
 ### Added
