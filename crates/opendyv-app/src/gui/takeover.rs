@@ -1,7 +1,7 @@
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Vec2};
 
 use super::app_picker::GhostPreviewTarget;
-use crate::runner::ghost_control::{self, Controller, GhostControl, Input, Mode, Request};
+use crate::runner::ghost_control::{self, Controller, GhostControl, Input, Mode, PointerAction, Request};
 
 pub(super) struct Takeover {
     control: Controller,
@@ -159,40 +159,44 @@ impl Held {
         let position = |pos: Pos2| {
             canvas.contains(pos).then(|| {
                 let pixel = ((pos - canvas.min) / canvas.size() * display).min(display - Vec2::splat(1.0));
-                Input::Pointer(pixel.x as i32, pixel.y as i32)
+                (pixel.x as i32, pixel.y as i32)
             })
         };
         match event {
             Event::PointerMoved(pos) => {
                 self.pointer = Some(pos);
-                if let Some(point) = position(pos) {
-                    batch.push(point);
+                if let Some((x, y)) = position(pos) {
+                    batch.push(Input::Pointer(x, y, PointerAction::Move));
                 }
             }
             Event::PointerButton { pos, button, pressed, modifiers } => {
                 self.pointer = Some(pos);
                 let Some((index, name)) = button_name(button) else { return };
-                if let Some(point) = position(pos) {
+                if self.buttons[index] == pressed {
+                    return;
+                }
+                if let Some((x, y)) = position(pos) {
                     self.modifiers(modifiers, batch);
-                    batch.push(point);
+                    let action = if pressed { PointerAction::Press(name) } else { PointerAction::Move };
+                    batch.push(Input::Pointer(x, y, action));
                 } else if pressed {
                     return;
                 }
-                if self.buttons[index] != pressed {
-                    self.buttons[index] = pressed;
-                    batch.push(Input::Button(name, pressed));
+                self.buttons[index] = pressed;
+                if !pressed {
+                    batch.push(Input::Release(name));
                 }
             }
             Event::PointerGone => {
                 self.pointer = None;
                 for (index, name) in ["left", "right", "middle"].into_iter().enumerate() {
                     if std::mem::take(&mut self.buttons[index]) {
-                        batch.push(Input::Button(name, false));
+                        batch.push(Input::Release(name));
                     }
                 }
             }
             Event::MouseWheel { unit, delta, modifiers, .. } => {
-                let Some(point) = self.pointer.and_then(position) else { return };
+                let Some((x, y)) = self.pointer.and_then(position) else { return };
                 self.modifiers(modifiers, batch);
                 self.wheel -= delta
                     * match unit {
@@ -203,7 +207,7 @@ impl Held {
                 let (dx, dy) = (self.wheel.x as i32, self.wheel.y as i32);
                 if dx != 0 || dy != 0 {
                     self.wheel -= egui::vec2(dx as f32, dy as f32);
-                    batch.extend([point, Input::Scroll(dx.clamp(-100, 100), dy.clamp(-100, 100))]);
+                    batch.push(Input::Pointer(x, y, PointerAction::Scroll(dx.clamp(-100, 100), dy.clamp(-100, 100))));
                 }
             }
             Event::ModifiersChanged(modifiers) => self.modifiers(modifiers, batch),

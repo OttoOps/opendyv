@@ -37,12 +37,10 @@ fn letterbox_ignores_presses_but_releases_a_drag_and_accumulates_trackpad_motion
     assert!(matches!(
         sent.as_slice(),
         [
-            Input::Pointer(639, 399),
-            Input::Button("left", true),
-            Input::Button("left", false),
-            Input::Pointer(320, 200),
-            Input::Pointer(320, 200),
-            Input::Scroll(-1, 1)
+            Input::Pointer(639, 399, PointerAction::Press("left")),
+            Input::Release("left"),
+            Input::Pointer(320, 200, PointerAction::Move),
+            Input::Pointer(320, 200, PointerAction::Scroll(-1, 1))
         ]
     ));
 }
@@ -188,18 +186,21 @@ mod live {
             .unwrap();
         }
 
-        fn hold(&mut self) {
+        fn canvas(&mut self) -> Rect {
             let frame = self.frame(vec![]);
             let texture = self.app.video.as_ref().unwrap().texture.id();
-            let canvas = frame
+            frame
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
                     Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
                     _ => None,
                 })
-                .unwrap();
-            let pos = canvas.lerp_inside(vec2(0.251, 0.751));
+                .unwrap()
+        }
+
+        fn hold(&mut self) {
+            let pos = self.canvas().lerp_inside(vec2(0.251, 0.751));
             self.frame(vec![
                 Event::PointerMoved(pos),
                 wheel(MouseWheelUnit::Line, vec2(0., 1.)),
@@ -234,25 +235,15 @@ mod live {
         message["results"][0].clone()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ghost_launcher_takes_over_releases_holds_and_hands_back() {
-        if opendyv_platform::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
-            return;
-        }
-        let ghost = GhostDesktop::start(640, 400, false).unwrap();
-        let (mut queue, mut events) = receive_on(ghost.target());
+    async fn connect(ghost: &GhostDesktop, flags: &[&str]) -> (Launcher, MockPeer, MockServer) {
         let peer = MockPeer::new();
         let server =
             MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
-        let crate::Commands::Gui(args) = crate::Cli::try_parse_from([
-            "opendyv",
-            "gui",
-            "--ghost",
-            "--no-audio",
-            "--no-ice-servers",
-            "--signaling-url",
-            &server.signaling_url(),
-        ])
+        let crate::Commands::Gui(args) = crate::Cli::try_parse_from(
+            ["opendyv", "gui", "--ghost", "--no-audio", "--no-ice-servers", "--signaling-url", &server.signaling_url()]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
         .unwrap()
         .command
         else {
@@ -270,6 +261,76 @@ mod live {
         peer.wait_for_received(1, WAIT).await.unwrap();
         let mut ui = Launcher { ctx, app };
         ui.wait_for_preview().await;
+        (ui, peer, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn takeover_skips_masked_pointer_actions_but_releases_a_drag() {
+        if opendyv_platform::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+            return;
+        }
+        let ghost = GhostDesktop::start(640, 400, false).unwrap();
+        let (mut queue, mut events) = receive_on(ghost.target());
+        let (mut ui, peer, server) =
+            connect(&ghost, &["--spotlight", "0,0,0.5,1", "--mask-region", "0,0,0.5,0.5", "--max-width", "320"]).await;
+        let mask = ui.app.session.preferences.live_session().unwrap().provider.health().frame_mask().unwrap();
+        assert_eq!(mask.mask.size(), (320, 200));
+        assert!(!mask.masks_point(160., 300.));
+        assert!(mask.masks_point(480., 300.) && mask.masks_point(160., 100.));
+        ui.click("Take over");
+        ui.wait(|mode| matches!(mode, Mode::Driving(_))).await;
+        let canvas = ui.canvas();
+        let visible = canvas.lerp_inside(vec2(0.251, 0.751));
+        for hidden in [canvas.lerp_inside(vec2(0.75, 0.75)), canvas.lerp_inside(vec2(0.25, 0.25))] {
+            ui.frame(vec![Event::PointerMoved(visible), button(visible, true)]);
+            ui.frame(vec![
+                Event::PointerMoved(hidden),
+                button(hidden, false),
+                button(hidden, true),
+                button(hidden, false),
+                wheel(MouseWheelUnit::Line, vec2(0., 1.)),
+            ]);
+            ui.frame(
+                [true, false]
+                    .map(|pressed| Event::Key {
+                        key: Key::B,
+                        physical_key: Some(Key::B),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                    .to_vec(),
+            );
+            timeout(WAIT, async {
+                loop {
+                    queue.roundtrip(&mut events).unwrap();
+                    if events.keys.last() == Some(&(48, false)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(events.position, Some((160., 300.)));
+            assert_eq!(events.buttons, [(0x110, true), (0x110, false)]);
+            assert!(events.scroll.is_empty());
+            events.keys.clear();
+            events.buttons.clear();
+        }
+        drop(ui);
+        peer.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ghost_launcher_takes_over_releases_holds_and_hands_back() {
+        if opendyv_platform::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+            return;
+        }
+        let ghost = GhostDesktop::start(640, 400, false).unwrap();
+        let (mut queue, mut events) = receive_on(ghost.target());
+        let (mut ui, peer, server) = connect(&ghost, &[]).await;
         assert!(!ui.app.session.taken_over());
         ui.click("Pick window");
         assert!(ui.app.session.app_picker.is_ghost_preview_picking());

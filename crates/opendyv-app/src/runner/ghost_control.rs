@@ -1,4 +1,6 @@
-use opendyv_platform::{DesktopCommandExecutor, GhostTarget, GhostUserInput, PlatformError, PrivacyMaskProvider};
+use opendyv_platform::{
+    DesktopCommandExecutor, DisplayInfo, GhostTarget, GhostUserInput, PlatformError, PrivacyMaskProvider, WindowRect,
+};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
@@ -9,10 +11,15 @@ pub(crate) enum Request {
     Pause,
 }
 
-pub(crate) enum Input {
-    Pointer(i32, i32),
-    Button(&'static str, bool),
+pub(crate) enum PointerAction {
+    Move,
+    Press(&'static str),
     Scroll(i32, i32),
+}
+
+pub(crate) enum Input {
+    Pointer(i32, i32, PointerAction),
+    Release(&'static str),
     Key(&'static str, bool),
 }
 
@@ -55,6 +62,7 @@ impl GhostControl {
         target: GhostTarget,
         dry_run: bool,
         provider: &Arc<PrivacyMaskProvider>,
+        fps: u32,
     ) -> anyhow::Result<()> {
         while self.request.changed().await.is_ok() {
             let request = *self.request.borrow_and_update();
@@ -69,9 +77,9 @@ impl GhostControl {
                 executor.begin_user_takeover().await?;
             }
             if request == Request::Drive && !self.request.has_changed()? && full_preview(provider) {
-                let target = target.clone();
-                let input = super::SessionGhost::run_if_active(move || target.open_user_input(dry_run)).await??;
-                self.drive(input, provider).await?;
+                let ghost = target.clone();
+                let input = super::SessionGhost::run_if_active(move || ghost.open_user_input(dry_run)).await??;
+                self.drive(input, provider, target.display(), fps).await?;
             }
             if !self.request.has_changed()? {
                 self.mode.send_replace(Mode::Paused);
@@ -80,7 +88,13 @@ impl GhostControl {
         Ok(())
     }
 
-    async fn drive(&self, mut input: GhostUserInput, provider: &Arc<PrivacyMaskProvider>) -> anyhow::Result<()> {
+    async fn drive(
+        &self,
+        mut input: GhostUserInput,
+        provider: &Arc<PrivacyMaskProvider>,
+        display: &DisplayInfo,
+        fps: u32,
+    ) -> anyhow::Result<()> {
         let (tx, mut rx) = mpsc::channel(16);
         self.mode.send_replace(Mode::Driving(tx));
         let mut request = self.request.clone();
@@ -91,20 +105,33 @@ impl GhostControl {
                 Some(events) = rx.recv() => events,
             };
             let provider = Arc::clone(provider);
+            let display = display.clone();
             let pending = request.clone();
             let session = self.mode.subscribe();
             let (client, interrupted) = super::SessionGhost::run_if_active(move || {
+                let active = || {
+                    !pending.has_changed().unwrap_or(true) && session.has_changed().is_ok() && full_preview(&provider)
+                };
                 for event in events {
-                    if pending.has_changed().unwrap_or(true)
-                        || session.has_changed().is_err()
-                        || !full_preview(&provider)
-                    {
+                    if !active() {
                         return Ok((input, true));
                     }
                     match event {
-                        Input::Pointer(x, y) => input.pointer_to(x, y)?,
-                        Input::Button(button, pressed) => input.button(button, pressed)?,
-                        Input::Scroll(dx, dy) => input.scroll_discrete(dx, dy)?,
+                        Input::Pointer(x, y, action) => {
+                            let pixel = WindowRect::new(x, y, 1, 1);
+                            let allowed = || provider.check_target(&display, pixel, false, fps).is_ok() && active();
+                            if !allowed() {
+                                continue;
+                            }
+                            input.pointer_to(x, y)?;
+                            match action {
+                                PointerAction::Move => {}
+                                _ if !allowed() => continue,
+                                PointerAction::Press(button) => input.button(button, true)?,
+                                PointerAction::Scroll(dx, dy) => input.scroll_discrete(dx, dy)?,
+                            }
+                        }
+                        Input::Release(button) => input.button(button, false)?,
                         Input::Key(key, pressed) => input.key(key, pressed)?,
                     }
                 }

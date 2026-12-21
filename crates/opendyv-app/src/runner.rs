@@ -6665,7 +6665,7 @@ async fn run_on_desktop(
             tokio::select! {
                 biased;
                 () = shutdown => {},
-                result = control.serve(&executor, target, opts.dry_run, &privacy.provider) => {
+                result = control.serve(&executor, target, opts.dry_run, &privacy.provider, fps) => {
                     input_failed = result.is_err();
                 }
             }
