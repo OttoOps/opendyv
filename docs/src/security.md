@@ -210,10 +210,12 @@ private files, see changes you make on the host and contact services.
 Discarding the layer cannot undo actions a service took.
 
 After the applications stop, the [terminal review](cli.md#ghost-desktop-options)
-lists paths and change types without showing file contents. Keep applies
-the whole list, including deletions. Even with `--dry-run`, applications
-can write files and you can choose to keep them. Review supports regular
-files and directories and refuses links, special files and mount crossings.
+lists paths and change types without showing file contents. If a path
+contains the session's access token or account ID, opendyv stops the
+review and discards the changes. Keep applies the whole list, including
+deletions. Even with `--dry-run`, applications can write files and you
+can choose to keep them. Review supports regular files and directories
+and refuses links, special files and mount crossings.
 Keep rechecks the paths and can fail if the host files changed. It copies
 file contents and ordinary permission bits, leaves existing directory
 metadata alone and omits ACLs and extended attributes.
