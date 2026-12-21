@@ -318,6 +318,19 @@ fn a_portal_lens_opens_no_input_backend() {
     assert!(injects_nothing(true, None));
 }
 
+/// Waits until the snapshot the capturer follows puts window `id` at `bounds`.
+fn wait_for_window_at(provider: &opendyv_platform::PrivacyMaskProvider, id: WindowId, bounds: WindowRect) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = provider.latest_windows().and_then(|windows| windows.window(id).map(|window| window.bounds));
+        if seen == Some(bounds) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "window {id:?} is at {seen:?}, not {bounds:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[tokio::test]
 async fn live_lens_switch_drops_queued_backlog_and_streams_curtain_then_first_safe_idr() {
     use opendyv_platform::{
@@ -374,10 +387,10 @@ async fn live_lens_switch_drops_queued_backlog_and_streams_curtain_then_first_sa
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    std::thread::sleep(Duration::from_millis(15));
 
     let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
     let provider = Arc::new(PrivacyMaskProvider::new(handle).with_windows(windows));
+    wait_for_window_at(&provider, app_b.id, app_b.bounds);
     let slot = Arc::clone(provider.lens());
 
     let frames = vec![[0x20, 0xCC, 0x40, 0xFF].repeat((disp.width * disp.height) as usize); 16];
@@ -451,7 +464,7 @@ async fn live_lens_switch_drops_queued_backlog_and_streams_curtain_then_first_sa
     let shrunk_rect = WindowRect::new(340, 40, 200, 140);
     let shrunk_enc = H264ScreenCapturer::lens_encoded_dimensions(shrunk_rect, &disp, disp.width, 10).unwrap();
     w_b_state.lock().unwrap().bounds = shrunk_rect;
-    std::thread::sleep(Duration::from_millis(20));
+    wait_for_window_at(&provider, app_b.id, shrunk_rect);
     let epoch_before_reshape = provider.health().protect_epoch();
     // Capturing invokes `follow_lens -> slot.reshape_from`, which must synchronously bump
     // `protect_epoch` so the queued old-crop frame is dropped by `SessionVideo`.
