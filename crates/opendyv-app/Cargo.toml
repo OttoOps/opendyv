@@ -45,7 +45,7 @@ signal-hook-registry = "1.4"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.10.1"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_WindowsProgramming", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_SystemServices"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_WindowsProgramming", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_SystemServices"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
