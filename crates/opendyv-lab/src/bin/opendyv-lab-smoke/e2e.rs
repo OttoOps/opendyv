@@ -578,19 +578,35 @@ pub(crate) fn with_mock<T>(
     account: Option<&str>,
     run: impl FnOnce(&Runtime, &MockServer, &MockPeer, &str) -> Result<T>,
 ) -> Result<T> {
+    with_mocks(wait, std::slice::from_ref(&peer), account, |runtime, servers, token| {
+        run(runtime, &servers[0], &peer, token)
+    })
+}
+
+fn with_mocks<T>(
+    wait: Duration,
+    peers: &[MockPeer],
+    account: Option<&str>,
+    run: impl FnOnce(&Runtime, &[MockServer], &str) -> Result<T>,
+) -> Result<T> {
     let token = synthetic_token()?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let server = runtime.block_on(MockServer::start(MockConfig {
-        answerer: Arc::new(peer.clone()),
-        expected_token: Some(token.clone()),
-        expected_account_id: account.map(str::to_owned),
-        ..Default::default()
-    }))?;
-    let outcome = run(&runtime, &server, &peer, &token);
+    let mut servers = Vec::new();
+    for peer in peers {
+        servers.push(runtime.block_on(MockServer::start(MockConfig {
+            answerer: Arc::new(peer.clone()),
+            expected_token: Some(token.clone()),
+            expected_account_id: account.map(str::to_owned),
+            ..Default::default()
+        }))?);
+    }
+    let outcome = run(&runtime, &servers, &token);
     let shutdown = runtime.block_on(async {
         timeout(wait, async {
-            peer.shutdown().await;
-            server.shutdown().await;
+            for (peer, server) in peers.iter().zip(servers) {
+                peer.shutdown().await;
+                server.shutdown().await;
+            }
         })
         .await
     });
