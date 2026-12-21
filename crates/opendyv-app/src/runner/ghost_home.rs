@@ -54,9 +54,15 @@ fn write_summary(
     writeln!(out, "Ghost home changes relative to $HOME: {added} added, {modified} modified, {deleted} deleted")?;
     if show_paths {
         for change in changes {
-            let path = creds.redact(&format!("{:?}", change.path));
+            let raw = change.path.to_string_lossy();
+            if [creds.access_token.as_str(), creds.account_id.as_deref().unwrap_or_default()]
+                .iter()
+                .any(|secret| !secret.is_empty() && raw.contains(secret))
+            {
+                return Err(io::Error::other("Discarded changes because a path contains session credentials"));
+            }
             let suffix = if change.directory { " (directory)" } else { "" };
-            writeln!(out, "  {:?} {path}{suffix}", change.kind)?;
+            writeln!(out, "  {:?} {:?}{suffix}", change.kind, change.path)?;
         }
     }
     out.flush()
@@ -75,7 +81,7 @@ mod tests {
             GhostHomeChange { path: "notes".into(), kind: GhostHomeChangeKind::Added, directory: true },
             GhostHomeChange { path: "notes/new\n\x1b[2J".into(), kind: GhostHomeChangeKind::Added, directory: false },
             GhostHomeChange { path: "file".into(), kind: GhostHomeChangeKind::Modified, directory: false },
-            GhostHomeChange { path: "synthetic-token".into(), kind: GhostHomeChangeKind::Deleted, directory: false },
+            GhostHomeChange { path: "obsolete".into(), kind: GhostHomeChangeKind::Deleted, directory: false },
         ];
         let mut output = Vec::new();
         write_summary(&mut output, &changes, &creds, false).unwrap();
@@ -90,9 +96,28 @@ mod tests {
                 r#"{counts}  Added "notes" (directory)
   Added "notes/new\n\u{{1b}}[2J"
   Modified "file"
-  Deleted "<redacted>"
+  Deleted "obsolete"
 "#
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_in_a_path_stops_review_before_terminal_escaping() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let creds = Credentials {
+            access_token: r"synthetic\value".into(),
+            account_id: Some("synthetic-account".into()),
+            source: AuthSource::EnvVar,
+        };
+        for path in [OsString::from(r"notes/synthetic\value"), OsString::from_vec(b"\xffsynthetic-account".to_vec())] {
+            let change = GhostHomeChange { path: path.into(), kind: GhostHomeChangeKind::Added, directory: false };
+            let mut output = Vec::new();
+            assert!(write_summary(&mut output, &[change], &creds, true).is_err());
+            assert!(!String::from_utf8(output).unwrap().contains("synthetic"));
+        }
     }
 }
