@@ -396,12 +396,30 @@ pub(crate) struct EisClient {
     after_flush: Option<Box<dyn FnMut() + Send>>,
 }
 
-// SAFETY: `EisClient` is exclusively owned and driven on the dedicated `opendyv-input` worker
-// thread (never shared concurrently across threads). `xkb::Keymap` wraps a refcounted C pointer
+// SAFETY: Each input worker or ghost user handle exclusively owns its client and keymaps.
+// They are never shared concurrently across threads. `xkb::Keymap` wraps a refcounted C pointer
 // whose `libxkbcommon` struct is immutable once compiled.
 unsafe impl Send for EisClient {}
 
 impl EisClient {
+    pub(crate) fn connect_ghost(socket: &Path, display: DisplayInfo) -> Result<Self, PlatformError> {
+        let stream = connect_unix_stream_with_timeout(socket, EIS_SETUP_TIMEOUT)
+            .map_err(|err| PlatformError::Input(format!("ghost EIS connection failed: {err}")))?;
+        Self::from_stream(stream, display, EIS_SETUP_TIMEOUT)
+    }
+
+    pub(crate) fn release_ghost_input(&mut self) -> Result<(), PlatformError> {
+        for button in self.pressed_buttons.keys().copied().collect::<Vec<_>>() {
+            self.button(button, Direction::Release)?;
+        }
+        let mut keys: Vec<_> = self.pressed_keys.keys().copied().collect();
+        keys.sort_by_key(|&key| crate::input::is_modifier_key(key));
+        for key in keys {
+            self.key(key, Direction::Release)?;
+        }
+        self.sync_roundtrip(Instant::now() + EIS_SETUP_TIMEOUT)
+    }
+
     pub(crate) fn from_stream(
         stream: UnixStream,
         expected_display: DisplayInfo,

@@ -37,7 +37,7 @@ pub use display::{
 };
 pub use ghost::{
     GhostDesktop, GhostFrame, GhostHomeChange, GhostHomeChangeKind, GhostHomeReview, GhostInput, GhostPreview,
-    GhostTarget, WriterPause,
+    GhostTarget, GhostUserInput, WriterPause,
 };
 pub use input::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
