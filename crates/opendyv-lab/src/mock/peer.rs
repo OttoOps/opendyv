@@ -302,6 +302,7 @@ impl PeerConnectionEventHandler for MockPeerEvents {
 #[derive(Clone)]
 pub struct MockPeer {
     shared: Arc<PeerShared>,
+    ice_failure_timeout: Option<Duration>,
 }
 
 impl Default for MockPeer {
@@ -333,6 +334,7 @@ impl MockPeer {
 
     fn build(open_script: Vec<PeerAction>, check_frame: Option<video::VideoFrameInspector>) -> Self {
         Self {
+            ice_failure_timeout: None,
             shared: Arc::new(PeerShared {
                 check_frame,
                 open_script,
@@ -342,6 +344,11 @@ impl MockPeer {
                 active: Arc::new(watch::Sender::new(0)),
             }),
         }
+    }
+
+    pub fn with_ice_failure_timeout(mut self, timeout: Duration) -> Self {
+        self.ice_failure_timeout = Some(timeout);
+        self
     }
 
     /// Queues the actions the peer runs for the next `input.text.append` it receives; one entry per prompt.
@@ -424,7 +431,10 @@ impl MockPeer {
         };
         let (inputs, rx) = mpsc::unbounded_channel();
         let pc = PendingPeer {
-            peer: Some((new_peer_connection(&inputs, claim, Arc::downgrade(&self.shared)).await?, active)),
+            peer: Some((
+                new_peer_connection(&inputs, claim, Arc::downgrade(&self.shared), self.ice_failure_timeout).await?,
+                active,
+            )),
             runtime: Handle::current(),
         };
         let dc = pc.get().pc.create_data_channel(DATACHANNEL_LABEL, Some(data_channel_init())).await?;
@@ -532,6 +542,7 @@ async fn new_peer_connection(
     inputs: &mpsc::UnboundedSender<Input>,
     connection: u64,
     shared: Weak<PeerShared>,
+    ice_failure_timeout: Option<Duration>,
 ) -> anyhow::Result<Arc<MockPeerHandle>> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
@@ -539,6 +550,7 @@ async fn new_peer_connection(
 
     let settings = SettingEngineBuilder::default()
         .with_include_loopback_candidate(true)
+        .with_ice_timeouts(None, ice_failure_timeout, None)
         .with_multicast_dns_mode(MulticastDnsMode::Disabled)
         .build();
 
@@ -796,7 +808,7 @@ mod tests {
         let active = Arc::new(watch::Sender::new(0));
         let (inputs, _rx) = mpsc::unbounded_channel();
         let (pending, pc) = runtime.block_on(async {
-            let pc = new_peer_connection(&inputs, 0, Weak::new()).await.unwrap();
+            let pc = new_peer_connection(&inputs, 0, Weak::new(), None).await.unwrap();
             let pending =
                 PendingPeer { peer: Some((Arc::clone(&pc), Active::new(&active))), runtime: Handle::current() };
             (pending, pc)
