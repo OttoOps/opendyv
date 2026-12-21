@@ -11,6 +11,7 @@ use opendyv_platform::{GhostPreview, InputBackendKind, OverlayState};
 use opendyv_protocol::{ClientEvent, MAX_EVENT_BYTES};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::takeover::Takeover;
 use crate::preferences::{LauncherCurtain, LauncherMasks};
 use crate::privacy_args::{LensChoice, LensRequest};
 use crate::procedure::{Procedure, SessionTrace};
@@ -138,6 +139,7 @@ struct Worker {
     observe: Weak<dyn Fn(SessionEvent) + Send + Sync>,
     confirmations: Confirmations,
     preview: Option<GhostPreview>,
+    takeover: Option<Takeover>,
     input: mpsc::Sender<StdinLine>,
     stop: Option<oneshot::Sender<()>>,
     updates: watch::Receiver<View>,
@@ -186,6 +188,9 @@ impl Session {
 
     /// Raises or lowers the curtain this launcher's sessions share, as `/curtain` does in one.
     pub fn set_curtain(&mut self, up: bool) {
+        if up && let Some(takeover) = self.takeover() {
+            takeover.pause();
+        }
         let events = self.curtain.set(up);
         if let Some(observe) = self.worker.as_ref().and_then(|worker| worker.observe.upgrade()) {
             for event in events {
@@ -199,7 +204,7 @@ impl Session {
     }
 
     pub fn privacy_badge(&mut self, ui: &mut egui::Ui) {
-        let interactive = self.view.connected && !self.stopping();
+        let interactive = self.view.connected && !self.stopping() && !self.taken_over();
         self.preferences.badge(ui, &self.options.privacy.cli, interactive, self.curtain.is_up());
     }
 
@@ -303,6 +308,27 @@ impl Session {
         Some((preview, std::time::Duration::from_secs_f64(1.0 / f64::from(fps))))
     }
 
+    pub fn takeover(&mut self) -> Option<&mut Takeover> {
+        self.worker.as_mut()?.takeover.as_mut()
+    }
+
+    pub fn taken_over(&self) -> bool {
+        self.worker.as_ref().and_then(|w| w.takeover.as_ref()).is_some_and(Takeover::active)
+    }
+
+    pub fn can_drive(&self) -> bool {
+        self.view.connected
+            && !self.stopping()
+            && self.view.privacy.is_none()
+            && !self.curtain.is_up()
+            && !self.preferences.open
+            && !self.masks.open
+            && !self.app_picker.windows_open
+            && !self.app_picker.captures_escape()
+            && self.worker.as_ref().is_some_and(|w| w.takeover.is_some() && !w.confirmations.pending())
+            && self.preferences.live_session().is_some_and(|s| crate::runner::ghost_control::full_preview(&s.provider))
+    }
+
     pub fn sharing_notice(&self) -> &'static str {
         if self.ghost() && !self.options.no_video {
             return if self.options.no_audio {
@@ -329,6 +355,9 @@ impl Session {
 
     fn stop_worker(&mut self) {
         self.app_picker.stop();
+        if let Some(takeover) = self.takeover() {
+            takeover.pause();
+        }
         if let Some(worker) = &mut self.worker
             && let Some(stop) = worker.stop.take()
         {
@@ -366,6 +395,19 @@ impl Session {
         let Some(worker) = &mut self.worker else { return };
         if worker.updates.has_changed().unwrap_or(true) {
             self.view = worker.updates.borrow_and_update().clone();
+        }
+        if self.taken_over() {
+            let focused = ctx.input(|i| {
+                i.raw.focused
+                    && i.viewport().minimized != Some(true)
+                    && i.viewport().occluded != Some(true)
+                    && !i.events.contains(&egui::Event::WindowFocused(false))
+            });
+            if (!focused || !self.can_drive())
+                && let Some(takeover) = self.takeover()
+            {
+                takeover.pause();
+            }
         }
         if self.view.finished {
             self.join();
@@ -459,11 +501,16 @@ impl Session {
         let policy = Arc::default();
         options.privacy.launcher_policy = Some(Arc::clone(&policy));
         let record = self.record;
+        options.dry_run |= self.dry_run;
+        let mut takeover = None;
         let preview = options.ghost.as_mut().filter(|_| !options.no_video).map(|ghost| {
-            ghost.preview = GhostPreview::default();
+            if !options.dry_run {
+                let (ui, control) = Takeover::new();
+                ghost.control = Some(control);
+                takeover = Some(ui);
+            }
             ghost.preview.clone()
         });
-        options.dry_run |= self.dry_run;
         options.initial_prompt = prompt.map(str::to_owned);
         self.overlay.clear();
         self.overlay.set_status_label(None);
@@ -487,8 +534,16 @@ impl Session {
         self.preferences.bind(Some(policy));
         self.app_picker.reset_session_visibility();
         self.draft = None;
-        self.worker =
-            Some(Worker { observe, confirmations, preview, input: tx, stop: Some(stop), updates: rx, thread });
+        self.worker = Some(Worker {
+            observe,
+            confirmations,
+            preview,
+            takeover,
+            input: tx,
+            stop: Some(stop),
+            updates: rx,
+            thread,
+        });
         Ok(())
     }
 }

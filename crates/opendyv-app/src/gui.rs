@@ -5,6 +5,7 @@ mod mask_editor;
 mod preferences;
 mod procedures;
 mod session;
+mod takeover;
 mod update_banner;
 
 use std::sync::Arc;
@@ -208,14 +209,19 @@ impl OpenDyvGui {
         self.update_video(ui.ctx(), frame);
         ui.horizontal(|ui| {
             let is_ghost_preview = self.session.preview().is_some();
-            let takeover_active =
-                self.session.preferences.live_session().is_some_and(|s| s.provider.is_takeover_active());
+            let takeover_active = self.session.taken_over();
             ui.strong(if is_ghost_preview {
                 if takeover_active { "Ghost preview (user takeover)" } else { "Ghost preview (watch only)" }
             } else {
                 "Annotations"
             });
             if is_ghost_preview {
+                let enabled = self.video.is_some() && self.session.can_drive() && ui.input(|i| i.focused);
+                if let Some(control) = self.session.takeover() {
+                    control.toolbar(ui, enabled);
+                }
+            }
+            if is_ghost_preview && !takeover_active {
                 let picker_ctx = self.session.picker_context();
                 if self.session.app_picker.is_ghost_preview_picking() {
                     if ui.small_button("Cancel pick").clicked() {
@@ -281,7 +287,7 @@ impl OpenDyvGui {
             };
             let drawables: &[OverlayDrawable] = if curtained { &[] } else { &self.drawables };
             let counts = paint_preview(&painter, preview_bounds, frame_size, picture, texture, drawables);
-            if self.session.app_picker.is_ghost_preview_picking()
+            if (self.session.app_picker.is_ghost_preview_picking() || self.session.taken_over())
                 && preview_bounds.is_positive()
                 && preview_bounds.is_finite()
                 && display.is_finite()
@@ -290,7 +296,17 @@ impl OpenDyvGui {
                 let scale = (preview_bounds.size() / display).min_elem();
                 let canvas = egui::Rect::from_center_size(preview_bounds.center(), display * scale);
                 let target = app_picker::GhostPreviewTarget { canvas, display };
-                self.session.ghost_preview_overlay(ui, &painter, &area, target);
+                if self.session.app_picker.is_ghost_preview_picking() {
+                    self.session.ghost_preview_overlay(ui, &painter, &area, target);
+                } else if self.session.can_drive() && self.video.is_some() {
+                    if let Some(control) = self.session.takeover() {
+                        control.forward(target);
+                    }
+                } else if let Some(control) = self.session.takeover() {
+                    control.pause();
+                }
+            } else if let Some(control) = self.session.takeover() {
+                control.pause();
             }
             if self.last_paint != Some((self.revision, counts)) {
                 self.last_paint = Some((self.revision, counts));
@@ -361,8 +377,12 @@ impl OpenDyvGui {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(control) = self.session.takeover() {
+            control.capture(ui.ctx());
+        }
         let active = self.session.active();
         let stopping = self.session.stopping();
+        let takeover = self.session.taken_over();
         let state = if stopping {
             "Stopping"
         } else if self.session.view.connected {
@@ -390,16 +410,22 @@ impl OpenDyvGui {
                     self.session.stop();
                 }
                 self.curtain_button(ui);
-                if ui.button("Preferences").clicked() {
+                if ui.add_enabled(!takeover, egui::Button::new("Preferences")).clicked() {
                     self.session.preferences.open = true;
                 }
-                if ui.button("Masks").on_hover_text("Draw the areas the session must not see or touch").clicked() {
+                if ui
+                    .add_enabled(!takeover, egui::Button::new("Masks"))
+                    .on_hover_text("Draw the areas the session must not see or touch")
+                    .clicked()
+                {
                     self.session.masks.open = true;
                 }
             });
         });
         self.session.privacy_badge(ui);
-        self.session.app_picker_toolbar(ui);
+        if !takeover {
+            self.session.app_picker_toolbar(ui);
+        }
         ui.horizontal(|ui| {
             ui.add_enabled(self.session.can_change_mode(), egui::Checkbox::new(&mut self.session.dry_run, "Dry run"))
                 .on_hover_text("Disables desktop input. Video and audio use the launch flags.");
@@ -451,18 +477,29 @@ impl OpenDyvGui {
                 ui.hyperlink_to("Privacy", "https://ottoops.com/opendyv/privacy.html");
             });
         }
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
-                    .id(egui::Id::unique(PROMPT_ID))
-                    .hint_text("Ask Skydive about your desktop…")
-                    .desired_width(ui.available_width() - 64.0),
-            );
-            let send = ui.add_enabled(self.ready() && !self.prompt.trim().is_empty(), egui::Button::new("Send"));
-            if send.clicked() || (self.ready() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                self.send(ui.ctx());
-            }
-        });
+        if takeover {
+            let paused = self.session.preferences.live_session().is_some_and(|s| s.provider.is_takeover_active());
+            ui.label(if paused {
+                "Agent input paused. Hand back to resume. Esc stops the session."
+            } else {
+                "Switching control. Esc stops the session."
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut PromptBuffer(&mut self.prompt))
+                        .id(egui::Id::unique(PROMPT_ID))
+                        .hint_text("Ask Skydive about your desktop…")
+                        .desired_width(ui.available_width() - 64.0),
+                );
+                let send = ui.add_enabled(self.ready() && !self.prompt.trim().is_empty(), egui::Button::new("Send"));
+                if send.clicked()
+                    || (self.ready() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    self.send(ui.ctx());
+                }
+            });
+        }
         let view = &self.session.view;
         if let Some(error) = view.error.as_ref().or(self.error.as_ref()) {
             ui.add(egui::Label::new(egui::RichText::new(error).color(egui::Color32::LIGHT_RED)).truncate());
@@ -747,7 +784,7 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn launcher() -> (egui::Context, OpenDyvGui) {
+    pub(super) fn launcher() -> (egui::Context, OpenDyvGui) {
         let crate::Commands::Gui(args) =
             crate::Cli::try_parse_from(["opendyv", "gui", "--dry-run", "--no-video", "--no-audio"]).unwrap().command
         else {
@@ -940,7 +977,12 @@ mod tests {
         .unwrap();
         let crate::Commands::Gui(args) = args.command else { unreachable!() };
         let (ctx, mut app) = launcher();
-        app.session = Session::new(args.into());
+        let ghost = opendyv_platform::GhostDesktop::start(640, 400, true).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(ghost.target().eis_socket()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut options: RunOptions = args.into();
+        options.ghost.as_mut().unwrap().attached = Some(ghost.target().clone());
+        app.session = Session::new(options);
         assert!(app.session.sharing_notice().contains("ghost desktop"));
         app.session
             .submit(&ctx, Some("inspect"), async {
@@ -949,6 +991,7 @@ mod tests {
             .unwrap();
         peer.wait_for_received(1, std::time::Duration::from_secs(15)).await.unwrap();
         app.session.poll(&ctx);
+        assert!(app.session.takeover().is_none());
         let executor = dry_executor(app.session.overlay.clone());
         assert!(
             execute(&executor, json!({"type":"computer.ink","tool":"pen","points":[[0.25,0.5],[0.75,0.5]]})).await.ok
@@ -998,6 +1041,7 @@ mod tests {
         .clear();
         assert!(!ctx.egui_is_using_pointer());
         drop(app);
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         peer.shutdown().await;
         server.shutdown().await;
     }

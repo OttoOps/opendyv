@@ -939,8 +939,8 @@ impl BridgeWait for Timeout {
     }
 }
 
-#[cfg(test)]
-mod user_input_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod user_input_tests;
 
 #[cfg(test)]
 mod tests {

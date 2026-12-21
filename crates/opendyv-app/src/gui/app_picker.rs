@@ -278,7 +278,6 @@ pub(super) struct AppPicker {
 impl AppPicker {
     /// Whether the picker is armed or a local confirmation dialog is open, so `Esc` should cancel
     /// the picker/confirmation instead of stopping a running session.
-    #[cfg(test)]
     pub fn captures_escape(&self) -> bool {
         !matches!(self.worker, PickWorker::Idle) || self.confirmation.is_some()
     }

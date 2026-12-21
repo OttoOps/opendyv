@@ -175,6 +175,7 @@ impl BranchRunner for GhostRunner {
             size: self.size,
             launch: Vec::new(),
             preview: GhostPreview::default(),
+            control: None,
             attached: Some(target.clone()),
         });
         let session = Session::start(options, self.credentials.clone())?;

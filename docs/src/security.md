@@ -169,13 +169,24 @@ closed (curtaining both encoded video and the launcher preview, and blocking
 input) with zero fallback to host `$SWAYSOCK`, `$DISPLAY`, host
 `$DBUS_SESSION_BUS_ADDRESS`, host window pickers, or host desktop capture
 and input backends. Ghost sessions also isolate launcher screen guards from
-host `$XDG_RUNTIME_DIR` guard files, apply privacy redaction before
-publishing live launcher previews and fork branch preview frames, and wire
-takeover/hand-back hooks into the live executor, window tracker, and video
-keyframe gate (coordinating with interactive preview takeover in #170 so
-takeover releases held agent input and keeps privacy masking active, while
-hand-back blocks agent input until a fresh post-settle window snapshot and
-post-hand-back IDR keyframe write complete).
+host `$XDG_RUNTIME_DIR` guard files and apply privacy redaction before
+publishing live launcher previews and fork branch preview frames.
+
+**Take over** in `opendyv gui --ghost` pauses agent input. The session
+still shares video, so the agent can see what you type wherever the
+app displays it outside a mask. The launcher keeps the same privacy
+masks on the preview and shared video. It sends key and pointer events
+through a separate connection to the ghost's private EIS socket and
+does not forward the contents of your desktop clipboard.
+
+Before you drive, opendyv releases the agent's held keys and mouse
+buttons. It refuses agent input during take-over and releases your
+held inputs on focus loss, a curtain, disconnect or **Hand back**.
+Only **Hand back** returns control to the agent. After the ghost confirms
+the releases, opendyv waits for focus to settle, a fresh window snapshot
+and a new video keyframe to reach the transport before agent input can
+resume.
+
 With `--ghost --dry-run`, opendyv skips the input worker
 and EIS bridge, opens no EIS connection and injects no events. It still
 starts the applications you request and shares the ghost unless you pass

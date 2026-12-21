@@ -1,4 +1,5 @@
 mod audio_summary;
+pub(crate) mod ghost_control;
 mod shutdown;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -62,6 +63,7 @@ pub struct GhostOptions {
     pub size: (u32, u32),
     pub launch: Vec<Box<[String]>>,
     pub preview: GhostPreview,
+    pub control: Option<ghost_control::GhostControl>,
     /// Drive a ghost the caller started, launched and will stop.
     pub attached: Option<GhostTarget>,
 }
@@ -72,6 +74,7 @@ impl Clone for GhostOptions {
             size: self.size,
             launch: self.launch.clone(),
             preview: GhostPreview::default(),
+            control: None,
             attached: self.attached.clone(),
         }
     }
@@ -6395,19 +6398,25 @@ async fn run_on_desktop(
     if let Some(resolved) = &effective_lens {
         check_lens_session(&resolved.choice, opts.no_video, on_desktop)?;
     }
-    let (mut config, preview, launcher) = match ghost {
+    let (mut config, preview, launcher, control) = match ghost {
         Some((desktop, ghost)) => {
             let target = match &desktop {
                 Some(desktop) => desktop.target().clone(),
                 None => ghost.attached.context("missing attached ghost desktop")?,
             };
-            (target.executor_config(opts.dry_run), ghost.preview, desktop.map(|desktop| (desktop, ghost.launch)))
+            let control = ghost.control.filter(|_| opts.launcher && !opts.no_video && !opts.dry_run);
+            (
+                target.executor_config(opts.dry_run),
+                ghost.preview,
+                desktop.map(|desktop| (desktop, ghost.launch)),
+                control.map(|control| (control, target)),
+            )
         }
         None => {
             let dry_run = injects_nothing(opts.dry_run, effective_lens.as_ref().map(|resolved| &resolved.choice));
             let (force_backend, display) = launch_display(dry_run, opts.no_video)?;
             let config = ExecutorConfig { dry_run, display, ghost: None, force_backend, privacy: None };
-            (config, GhostPreview::default(), None)
+            (config, GhostPreview::default(), None, None)
         }
     };
     let fps = opts.fps.max(1);
@@ -6650,6 +6659,20 @@ async fn run_on_desktop(
         loop_config.local_note(&lens_notice(lens, privacy.lens_source()));
     }
     let observe = loop_config.observe.clone();
+    let mut input_failed = false;
+    let shutdown = async {
+        if let Some((control, target)) = control {
+            tokio::select! {
+                biased;
+                () = shutdown => {},
+                result = control.serve(&executor, target, opts.dry_run, &privacy.provider) => {
+                    input_failed = result.is_err();
+                }
+            }
+        } else {
+            shutdown.await;
+        }
+    };
     let result = run_managed_session_with_audio(
         &mut session,
         &executor,
@@ -6664,6 +6687,7 @@ async fn run_on_desktop(
         shutdown,
     )
     .await;
+    ensure!(!input_failed, "Ghost input failed. The session stopped.");
     if let Some(summary) = summary {
         let report = summary.get().copied().unwrap_or_default();
         let line = report.line(opts.no_audio, session.inbound_audio_snapshot());
