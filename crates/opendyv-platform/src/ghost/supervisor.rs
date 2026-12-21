@@ -13,7 +13,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{GhostTarget, WriterPause};
+use super::{GhostTarget, WriterPause, home};
+
+pub(super) enum Mode<'a> {
+    Shared,
+    CowHome,
+    Confined(&'a Path),
+}
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP: Duration = Duration::from_millis(50);
@@ -83,10 +89,12 @@ fn signal(pid: u32, matches: impl FnOnce(u32, u64) -> bool, sig: i32) -> Result<
 
 fn systemctl(args: &[&str]) -> bool {
     let mut command = Command::new("systemctl");
-    scrub(&mut command);
-    let Ok(mut child) =
-        command.arg("--user").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-    else {
+    succeeds(command.arg("--user").args(args))
+}
+
+pub(super) fn succeeds(command: &mut Command) -> bool {
+    scrub(command);
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
         return false;
     };
     let until = Instant::now() + Duration::from_secs(2);
@@ -140,13 +148,17 @@ fn apps_name(dir: &Path) -> String {
     format!("opendyv-{}", dir.file_name().unwrap().to_string_lossy())
 }
 
-fn runtime_root() -> Result<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
+pub(super) fn runtime_path() -> Result<PathBuf> {
     let parent = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir() && p.as_os_str().len() <= 36)
         .unwrap_or_else(std::env::temp_dir);
-    let root = parent.join(format!("opendyv-{uid}"));
+    let uid = unsafe { libc::geteuid() };
+    Ok(parent.canonicalize()?.join(format!("opendyv-{uid}")))
+}
+
+fn runtime_root(root: PathBuf) -> Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
     if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&root)
         && err.kind() != io::ErrorKind::AlreadyExists
     {
@@ -186,13 +198,13 @@ fn reap(root: &Path) -> Result<File> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        fs::remove_dir_all(path)?;
+        home::remove_runtime(&path)?;
     }
     Ok(guard)
 }
 
 pub(super) fn reap_stale() -> Result<()> {
-    reap(&runtime_root()?).map(drop)
+    reap(&runtime_root(runtime_path()?)?).map(drop)
 }
 
 fn reserve(root: &Path) -> Result<(PathBuf, File)> {
@@ -265,6 +277,7 @@ struct Confined {
 pub(super) struct Supervisor {
     dir: PathBuf,
     _lock: File,
+    overlay: Option<home::Overlay>,
     confined: Option<Confined>,
     child: Option<Child>,
     identity: Option<Identity>,
@@ -273,19 +286,39 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn start(width: u32, height: u32, writable: Option<&Path>) -> Result<(Self, GhostTarget)> {
+    pub fn start(width: u32, height: u32, mode: Mode<'_>) -> Result<(Self, GhostTarget)> {
         ensure!(
             (16..=8192).contains(&width) && (16..=8192).contains(&height) && width * height <= 16_777_216,
             "invalid ghost dimensions"
         );
-        if writable.is_some() {
-            super::confine::check()?;
-        }
-        let root = runtime_root()?;
+        let (check, systemd_run) = crate::linux_probe::ghost_tools();
+        ensure!(check.status == crate::ReadinessStatus::Ready, "{}", check.summary);
+        let root = runtime_path()?;
+        let overlay = match mode {
+            Mode::CowHome => Some(home::Overlay::new(&root)?),
+            Mode::Confined(_) => {
+                super::confine::check()?;
+                None
+            }
+            Mode::Shared => None,
+        };
+        let root = runtime_root(root)?;
         let (dir, lock) = reserve(&root)?;
-        let mut this =
-            Self { dir, _lock: lock, confined: None, child: None, identity: None, channel: None, stopped: false };
-        let dir = &this.dir;
+        let mut this = Self {
+            dir,
+            _lock: lock,
+            overlay,
+            confined: None,
+            child: None,
+            identity: None,
+            channel: None,
+            stopped: false,
+        };
+        if this.overlay.is_some() {
+            home::prepare(&this.dir)?;
+        }
+        let runtime = this.runtime();
+        let dir = &runtime;
         ensure!(
             dir.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
                 && dir.as_os_str().len() < 72,
@@ -294,7 +327,7 @@ impl Supervisor {
         for sub in ["config", "data", "cache", "state"] {
             fs::create_dir(dir.join(sub))?;
         }
-        if let Some(workspace) = writable {
+        if let Mode::Confined(workspace) = mode {
             let workspace = workspace.canonicalize().context("cannot resolve the ghost workspace")?;
             ensure!(workspace.is_dir(), "ghost workspace is not a directory");
             ensure!(
@@ -312,7 +345,6 @@ impl Supervisor {
             })?;
             this.confined = Some(Confined { workspace, apps, confinement: None, launched: Vec::new() });
         }
-        let dir = &this.dir;
         fs::write(
             dir.join("sway.conf"),
             format!(
@@ -320,8 +352,7 @@ impl Supervisor {
             ),
         )?;
         fs::write(dir.join("supervisor.sh"), include_str!("supervisor.sh"))?;
-        let scope = (crate::probe_ghost_readiness().systemd_run && systemctl(&["show", "--property=Version"]))
-            .then(|| scope_name(dir));
+        let scope = (systemd_run && systemctl(&["show", "--property=Version"])).then(|| scope_name(&this.dir));
         this.spawn(scope)?;
         let target = this.wait_for_display(width, height)?;
         if let Some(confined) = &mut this.confined {
@@ -336,26 +367,37 @@ impl Supervisor {
         Ok((this, target))
     }
 
+    fn runtime(&self) -> PathBuf {
+        if self.overlay.is_some() { self.dir.join("run") } else { self.dir.clone() }
+    }
+
     /// Where launches keep private browser and editor profiles.
     pub fn profiles(&self) -> PathBuf {
-        if self.confined.is_some() { self.dir.join("app") } else { self.dir.clone() }
+        if self.confined.is_some() { self.dir.join("app") } else { self.runtime() }
     }
 
     fn handshake(&mut self, scope: Option<&str>) -> Result<(u32, BufReader<UnixStream>)> {
+        let payload =
+            if let Some(overlay) = &self.overlay { overlay.command(&self.dir) } else { Command::new("/bin/sh") };
         let mut command = if let Some(unit) = scope {
             let mut cmd = Command::new("systemd-run");
-            cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit", unit, "/bin/sh"]);
+            cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit", unit])
+                .arg(payload.get_program())
+                .args(payload.get_args());
             cmd
         } else {
-            Command::new("/bin/sh")
+            payload
         };
         scrub(&mut command);
         let (control, remote) = UnixStream::pair()?;
         control.set_read_timeout(Some(TIMEOUT))?;
         control.set_write_timeout(Some(TIMEOUT))?;
-        command.arg(self.dir.join("supervisor.sh")).arg(&self.dir);
+        let runtime = self.runtime();
+        command.arg(runtime.join("supervisor.sh")).arg(&runtime);
         if self.confined.is_some() {
             command.arg("confined");
+        } else if self.overlay.is_some() {
+            command.arg("cow").env("TMPDIR", runtime);
         }
         command
             .stdin(OwnedFd::from(remote.try_clone()?))
@@ -378,7 +420,11 @@ impl Supervisor {
         let mut channel = BufReader::new(control);
         let mut response = String::new();
         channel.read_line(&mut response)?;
-        ensure!(response.trim() == pid.to_string(), "failed to start ghost supervisor");
+        if self.overlay.is_some() {
+            ensure!(response.trim() == "cow", "failed to start copy-on-write ghost home with bwrap --overlay");
+        } else {
+            ensure!(response.trim() == pid.to_string(), "failed to start ghost supervisor");
+        }
         Ok((pid, channel))
     }
 
@@ -404,18 +450,19 @@ impl Supervisor {
     }
 
     fn wait_for_display(&mut self, width: u32, height: u32) -> Result<GhostTarget> {
+        let runtime = self.runtime();
         let until = Instant::now() + TIMEOUT;
         loop {
             ensure!(self.child.as_mut().unwrap().try_wait()?.is_none(), "ghost supervisor exited");
-            if self.dir.join("bus").symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket()) {
-                for entry in fs::read_dir(&self.dir)? {
+            if runtime.join("bus").symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket()) {
+                for entry in fs::read_dir(&runtime)? {
                     let entry = entry?;
                     if entry.file_name().to_string_lossy().starts_with("wayland-") && entry.file_type()?.is_socket() {
                         let wayland = entry.path();
                         if let Ok(discovery) = crate::display::ghost_displays(&wayland) {
                             let display = discovery.primary_display()?;
                             if (display.width, display.height) == (width, height) {
-                                let target = GhostTarget { display, wayland, eis: self.dir.join("eis") };
+                                let target = GhostTarget { display, wayland, eis: runtime.join("eis") };
                                 if target.sway_ipc_socket().is_some() {
                                     return Ok(target);
                                 }
@@ -511,10 +558,12 @@ impl Supervisor {
         confined.apps.freeze()
     }
 
-    pub fn stop(&mut self) -> Result<()> {
-        if self.stopped {
-            return Ok(());
-        }
+    pub fn review_home(&mut self) -> Result<home::Plan> {
+        self.quiesce()?;
+        self.overlay.as_ref().context("ghost has no copy-on-write home")?.review(&self.dir)
+    }
+
+    fn quiesce(&mut self) -> Result<()> {
         if let Some(confined) = &mut self.confined {
             super::cgroup::kill(confined.apps.path())?;
             for child in &mut confined.launched {
@@ -529,9 +578,20 @@ impl Supervisor {
             let _ = child.kill();
             child.wait()?;
         }
+        self.child = None;
+        self.identity = None;
+        self.channel = None;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.quiesce()?;
         let guard = File::open(self.dir.parent().unwrap())?;
         guard.lock()?;
-        fs::remove_dir_all(&self.dir)?;
+        home::remove_runtime(&self.dir)?;
         self.stopped = true;
         Ok(())
     }

@@ -63,12 +63,14 @@ pub struct PlatformReadiness {
 pub struct GhostReadiness {
     pub check: ReadinessCheck,
     pub systemd_run: bool,
+    pub cow_home: ReadinessCheck,
 }
 
 pub fn probe_ghost_readiness() -> GhostReadiness {
     #[cfg(target_os = "linux")]
     {
-        ghost_prerequisites(|tool| crate::ydotool::find_executable_on_path(tool).is_some())
+        let (check, systemd_run) = ghost_tools();
+        GhostReadiness { check, systemd_run, cow_home: crate::ghost::home::probe() }
     }
     #[cfg(not(target_os = "linux"))]
     GhostReadiness {
@@ -78,11 +80,23 @@ pub fn probe_ghost_readiness() -> GhostReadiness {
             remediation: Vec::new(),
         },
         systemd_run: false,
+        cow_home: ReadinessCheck {
+            status: ReadinessStatus::Unavailable,
+            summary: "Copy-on-write ghost homes require Linux".into(),
+            remediation: vec![],
+        },
     }
 }
 
+pub(crate) fn ghost_tools() -> (ReadinessCheck, bool) {
+    #[cfg(target_os = "linux")]
+    return ghost_prerequisites(|tool| crate::ydotool::find_executable_on_path(tool).is_some());
+    #[cfg(not(target_os = "linux"))]
+    (probe_ghost_readiness().check, false)
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn ghost_prerequisites(found: impl Fn(&str) -> bool) -> GhostReadiness {
+fn ghost_prerequisites(found: impl Fn(&str) -> bool) -> (ReadinessCheck, bool) {
     let missing = ["sway", "dbus-daemon"].into_iter().filter(|tool| !found(tool)).collect::<Vec<_>>();
     let check = if missing.is_empty() {
         ReadinessCheck {
@@ -98,7 +112,7 @@ fn ghost_prerequisites(found: impl Fn(&str) -> bool) -> GhostReadiness {
             remediation: vec![format!("Install {tools} on PATH")],
         }
     };
-    GhostReadiness { check, systemd_run: found("systemd-run") }
+    (check, found("systemd-run"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,7 +707,7 @@ fn evaluate_input_readiness(
             }
 
             match input_backend {
-                InputBackendKind::LinuxGhost => probe_ghost_readiness().check,
+                InputBackendKind::LinuxGhost => ghost_tools().0,
                 InputBackendKind::LinuxWaylandPortal => {
                     if !layout_authoritative {
                         return ReadinessCheck {
@@ -1319,14 +1333,14 @@ mod tests {
 
     #[test]
     fn ghost_checks_only_required_binaries_and_reports_optional_scope_support() {
-        let probe = ghost_prerequisites(|name| matches!(name, "sway" | "dbus-daemon"));
-        assert_eq!(probe.check.status, ReadinessStatus::Ready);
-        assert!(!probe.systemd_run);
+        let (check, scope) = ghost_prerequisites(|name| matches!(name, "sway" | "dbus-daemon"));
+        assert_eq!(check.status, ReadinessStatus::Ready);
+        assert!(!scope);
         for missing in ["sway", "dbus-daemon"] {
-            let probe = ghost_prerequisites(|name| name != missing);
-            assert_eq!(probe.check.status, ReadinessStatus::Unavailable);
-            assert!(probe.check.summary.contains(missing));
-            assert!(probe.systemd_run);
+            let (check, scope) = ghost_prerequisites(|name| name != missing);
+            assert_eq!(check.status, ReadinessStatus::Unavailable);
+            assert!(check.summary.contains(missing));
+            assert!(scope);
         }
     }
 
