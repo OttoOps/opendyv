@@ -286,6 +286,25 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
+    pub(super) fn reserve(root: PathBuf, overlay: Option<home::Overlay>) -> Result<Self> {
+        let root = runtime_root(root)?;
+        let (dir, lock) = reserve(&root)?;
+        let this = Self {
+            dir,
+            _lock: lock,
+            overlay,
+            confined: None,
+            child: None,
+            identity: None,
+            channel: None,
+            stopped: false,
+        };
+        if this.overlay.is_some() {
+            home::prepare(&this.dir)?;
+        }
+        Ok(this)
+    }
+
     pub fn start(width: u32, height: u32, mode: Mode<'_>) -> Result<(Self, GhostTarget)> {
         ensure!(
             (16..=8192).contains(&width) && (16..=8192).contains(&height) && width * height <= 16_777_216,
@@ -302,21 +321,7 @@ impl Supervisor {
             }
             Mode::Shared => None,
         };
-        let root = runtime_root(root)?;
-        let (dir, lock) = reserve(&root)?;
-        let mut this = Self {
-            dir,
-            _lock: lock,
-            overlay,
-            confined: None,
-            child: None,
-            identity: None,
-            channel: None,
-            stopped: false,
-        };
-        if this.overlay.is_some() {
-            home::prepare(&this.dir)?;
-        }
+        let mut this = Self::reserve(root, overlay)?;
         let runtime = this.runtime();
         let dir = &runtime;
         ensure!(

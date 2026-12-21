@@ -6,14 +6,19 @@ use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 fn fixture(root: &Path) -> Result<Overlay> {
+    prepare(root)?;
+    let path = seed_home(root)?;
+    Ok(Overlay { bwrap: "bwrap".into(), home: File::open(&path)?, path, started: SystemTime::now() })
+}
+
+fn seed_home(root: &Path) -> Result<PathBuf> {
     let path = root.join("home");
     fs::create_dir_all(path.join("tree/nested"))?;
     fs::write(path.join("tree/nested/old"), "gone")?;
     fs::write(path.join("deleted"), "remove")?;
     fs::write(path.join("modified"), "before")?;
     fs::write(path.join("untouched"), "unchanged")?;
-    prepare(root)?;
-    Ok(Overlay { bwrap: "bwrap".into(), home: File::open(&path)?, path, started: SystemTime::now() })
+    Ok(path)
 }
 
 #[test]
@@ -139,6 +144,32 @@ fn stale_cleanup_handles_restricted_overlay_work_without_following_links() -> Re
 const CHILD: &str = "ghost::home::tests::owner";
 const CASE: &str = "OPENDYV_COW_HOME_TEST";
 
+fn offline_ghost(home: &Path) -> Result<GhostDesktop> {
+    let overlay =
+        Overlay { bwrap: PathBuf::new(), home: File::open(home)?, path: home.to_owned(), started: SystemTime::now() };
+    let supervisor = supervisor::Supervisor::reserve(supervisor::runtime_path()?, Some(overlay))?;
+    let run = supervisor.profiles();
+    let upper = run.parent().unwrap().join("cow/upper");
+    fs::write(upper.join("modified"), "after")?;
+    File::create(upper.join("deleted"))?;
+    setxattr(upper.join("deleted"), "user.overlay.whiteout", b"y", XattrFlags::empty())?;
+    fs::create_dir(upper.join("tree"))?;
+    setxattr(upper.join("tree"), "user.overlay.opaque", b"y", XattrFlags::empty())?;
+    fs::write(upper.join("tree/new"), "new")?;
+    let display = crate::DisplayInfo {
+        id: 1,
+        name: "HEADLESS-1".into(),
+        x: 0,
+        y: 0,
+        width: 480,
+        height: 320,
+        scale_factor: 1.,
+        is_primary: true,
+    };
+    let target = crate::GhostTarget::from_sockets_for_test(run.join("wayland-0"), run.join("eis"), display);
+    Ok(GhostDesktop { target, bridge: None, supervisor })
+}
+
 #[test]
 fn owner() -> Result<()> {
     let Ok(case) = std::env::var(CASE) else { return Ok(()) };
@@ -146,25 +177,28 @@ fn owner() -> Result<()> {
         GhostDesktop::reap_stale()?;
         return Ok(());
     }
-    let readiness = probe_ghost_readiness();
     if case == "missing" {
+        let readiness = probe_ghost_readiness();
         assert_eq!(readiness.cow_home.status, ReadinessStatus::Unavailable);
         assert_eq!(readiness.check.status, ReadinessStatus::Ready);
         return Ok(());
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let base = home.parent().unwrap();
-    if readiness.cow_home.status != ReadinessStatus::Ready {
-        eprintln!("skipping live overlay: {}", readiness.cow_home.summary);
-        return Ok(());
-    }
-    let mut ghost = GhostDesktop::start_cow_home(480, 320, true)?;
+    let (case, ghost) = if let Some(case) = case.strip_prefix("live-") {
+        let readiness = probe_ghost_readiness();
+        ensure!(readiness.check.status == ReadinessStatus::Ready, "{}", readiness.check.summary);
+        ensure!(readiness.cow_home.status == ReadinessStatus::Ready, "{}", readiness.cow_home.summary);
+        let mut ghost = GhostDesktop::start_cow_home(480, 320, true)?;
+        for arg in ["edit", "verify"] {
+            ghost.launch(&[base.join("opendyv-lab").display().to_string(), arg.into()])?;
+        }
+        (case, ghost)
+    } else {
+        (case.as_str(), offline_ghost(&home)?)
+    };
     let runtime = ghost.runtime_dir().to_owned();
     let session = runtime.parent().unwrap();
-    let app = base.join("opendyv-lab");
-    let launch = |ghost: &mut GhostDesktop, arg: &str| ghost.launch(&[app.display().to_string(), arg.into()]);
-    launch(&mut ghost, "edit")?;
-    launch(&mut ghost, "verify")?;
     let unchanged = || -> Result<()> {
         assert_eq!(fs::read_to_string(home.join("modified"))?, "before");
         assert!(home.join("tree/nested/old").exists() && home.join("deleted").exists());
@@ -231,18 +265,28 @@ fn unavailable_overlay_leaves_base_ghost_ready() -> Result<()> {
 }
 
 #[test]
+fn on_disk_overlay_keep_discard_stop_and_sigkill_recovery() -> Result<()> {
+    lifecycle(false)
+}
+
+#[test]
+#[ignore = "requires Sway, dbus-daemon and bwrap with user namespaces and OverlayFS"]
 fn live_ghost_shares_an_overlay_until_review_and_recovers_after_sigkill() -> Result<()> {
-    if crate::linux_probe::ghost_tools().0.status != ReadinessStatus::Ready {
-        return Ok(());
-    }
+    lifecycle(true)
+}
+
+fn lifecycle(live: bool) -> Result<()> {
     for case in ["keep", "discard", "stop", "crash"] {
         let root = tempfile::tempdir_in("/tmp")?;
         let dir = root.path();
-        let overlay = fixture(dir)?;
-        let app = dir.join("opendyv-lab");
-        fs::write(
-            &app,
-            r#"#!/bin/sh
+        let home = seed_home(dir)?;
+        let mut command = child(dir, case)?;
+        if live {
+            command.env(CASE, format!("live-{case}"));
+            let app = dir.join("opendyv-lab");
+            fs::write(
+                &app,
+                r#"#!/bin/sh
 set -eu
 cd "$HOME"
 if [ "$1" = edit ]; then
@@ -258,9 +302,10 @@ else
     test -f tree/new
 fi
 "#,
-        )?;
-        fs::set_permissions(&app, Permissions::from_mode(0o700))?;
-        let mut process = child(dir, case)?.spawn()?;
+            )?;
+            fs::set_permissions(&app, Permissions::from_mode(0o700))?;
+        }
+        let mut process = command.spawn()?;
         if case == "crash" {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
@@ -272,13 +317,10 @@ fi
                     assert!(Path::new(&path).exists());
                     assert!(child(dir, "reap")?.status()?.success());
                     assert!(!Path::new(&path).exists());
-                    assert_eq!(fs::read_to_string(overlay.path.join("modified"))?, "before");
+                    assert_eq!(fs::read_to_string(home.join("modified"))?, "before");
                     break;
                 }
-                if let Some(status) = process.try_wait()? {
-                    assert!(status.success());
-                    break;
-                }
+                ensure!(process.try_wait()?.is_none(), "owner exited before SIGKILL");
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(10));
             }
