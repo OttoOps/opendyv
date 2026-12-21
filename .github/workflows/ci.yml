@@ -201,12 +201,16 @@ jobs:
         run: lab/container kani
 
   lab-smoke:
-    name: lab smoke (ubuntu-latest)
+    name: lab smoke ${{ matrix.session }} (ubuntu-latest)
     needs: [changes, candidate-image]
     permissions:
       contents: read
       packages: read
     if: "!cancelled() && !failure() && needs.changes.outputs.code == 'true'"
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [X11, Wayland]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -222,22 +226,26 @@ jobs:
       - *rust-cache
 
       - name: Run X11 lab smoke
+        if: matrix.session == 'X11'
         run: lab/container x11
 
       - name: Run Wayland lab smoke
+        if: matrix.session == 'Wayland'
         run: lab/container wayland
 
       - name: Run ghost isolation smoke
+        if: matrix.session == 'Wayland'
         run: lab/container ghost
 
       - name: Run fork comparison smoke
+        if: matrix.session == 'Wayland'
         run: lab/container fork
 
       - name: Upload lab smoke logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: opendyv-lab-smoke-logs
+          name: opendyv-lab-smoke-logs-${{ matrix.session }}
           path: lab-cache/runs/opendyv-lab-smoke-*
           if-no-files-found: ignore
           retention-days: 7

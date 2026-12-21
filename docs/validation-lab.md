@@ -141,16 +141,17 @@ never save it, so only `main` and manual dispatches write entries. The
 platform job uploads
 `lab-cache/target/release/opendyv` as `opendyv-linux-x86_64`.
 
-The `lab-smoke` job appears as `lab smoke (ubuntu-latest)` and runs as the
-ordinary runner user.
+The `lab-smoke` job runs as the ordinary runner user in two parallel rows,
+`lab smoke X11 (ubuntu-latest)` and `lab smoke Wayland (ubuntu-latest)`.
 
 - It is gated by the `changes` job's `code` output. On pull requests and
   merge groups, path and release-bump filtering runs it whenever code,
   build scripts, lab files, or `.github/workflows/ci.yml` change and skips
   it on docs-only changes and pure release version bumps. Pushes to `main`
   and manual dispatches always set `code=true` and run the job.
-- It runs `lab/container x11`, `lab/container wayland`, `lab/container ghost`
-  and `lab/container fork` in sequence. If a runner's kernel lacks Landlock
+- The X11 row runs `lab/container x11`. The Wayland row runs
+  `lab/container wayland`, `lab/container ghost` and `lab/container fork` in
+  sequence. Both restore the same Cargo cache. If a runner's kernel lacks Landlock
   ABI 9, the fork session checks the refusal and prints a `GAP` line. The 30-minute timeout allows for a cold image build and an
   empty Cargo cache.
 - Smoke output streams directly through the runner's log pipe to the job log
