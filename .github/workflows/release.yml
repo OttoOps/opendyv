@@ -2,6 +2,7 @@ name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
     paths:
@@ -35,7 +36,7 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -119,10 +120,53 @@ jobs:
           targets=$(jq -c --argjson macos "$macos" 'map(select($macos or .os != "macos-15"))' <<< "$TARGETS")
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
+  dist-cache:
+    name: dist cache (${{ matrix.target }})
+    needs: [version]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.version.outputs.targets) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - &rust-toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Look for this dependency set in the cache
+        id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist-${{ matrix.target }}
+          lookup-only: true
+
+      - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)
+        if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+        run: bash .cargo-lane/golden-setup.sh
+
+      - name: Build the dependencies to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
+
   build:
     name: build (${{ matrix.target }})
     needs: [version]
-    if: needs.version.outputs.build == 'true'
+    if: >-
+      needs.version.outputs.build == 'true' &&
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main')
     permissions:
       contents: read
     strategy:
@@ -146,9 +190,13 @@ jobs:
         if: runner.os == 'Linux'
         run: bash .cargo-lane/golden-setup.sh
 
-      - uses: dtolnay/rust-toolchain@stable
+      - *rust-toolchain
+
+      - name: Restore the dependencies built on main
+        uses: Swatinem/rust-cache@v2
         with:
-          targets: ${{ matrix.target }}
+          shared-key: dist-${{ matrix.target }}
+          save-if: false
 
       - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
 
