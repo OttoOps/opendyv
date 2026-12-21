@@ -506,6 +506,55 @@ exec sleep 60
     }
 
     #[tokio::test]
+    async fn concurrent_ghosts_isolate_capture_and_eis_through_teardown() {
+        if crate::probe_ghost_readiness().check.status != crate::ReadinessStatus::Ready {
+            return;
+        }
+        let mut ghosts = std::thread::scope(|scope| {
+            [480, 512, 544]
+                .map(|width| {
+                    scope.spawn(move || {
+                        let ghost = GhostDesktop::start(width, 320, false).unwrap();
+                        let preview = GhostPreview::default();
+                        let capture = ghost.target().open_capture(width, 15, preview.clone()).unwrap();
+                        (ghost, capture, preview, width)
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+                .into_iter()
+                .collect::<Vec<_>>()
+        });
+        let mut connections = [0; 3];
+        while !ghosts.is_empty() {
+            for (index, (ghost, capture, preview, width)) in ghosts.iter_mut().enumerate() {
+                assert_eq!(capture.backend_name(), "wlr-screencopy");
+                let frame = capture.capture_and_encode().unwrap();
+                assert_eq!((frame.width, frame.height), (*width, 320));
+                assert_eq!(preview.latest().unwrap().width, *width);
+                let executor =
+                    DesktopCommandExecutor::new(ghost.target().executor_config(false), Arc::default()).unwrap();
+                let mut command = CommandBody::empty(CommandKind::Move);
+                command.x = Some(0.25);
+                command.y = Some(0.5);
+                let result = executor.execute("move", &command).await;
+                assert!(result.ok, "{:?}", result.error);
+                executor.shutdown().await.unwrap();
+                drop(executor);
+                connections[index] += 1;
+                let bridge = ghost.bridge.as_ref().unwrap();
+                let (count, _) = bridge.sync_snapshot(&mut bridge::Timeout, std::time::Duration::from_secs(3)).unwrap();
+                assert_eq!(count, connections[index]);
+            }
+            let (ghost, mut capture, ..) = ghosts.pop().unwrap();
+            let dir = ghost.runtime_dir().to_owned();
+            ghost.stop().unwrap();
+            assert!(!dir.exists());
+            assert!(capture.capture_and_encode().is_err());
+            GhostDesktop::reap_stale().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn headless_capture_and_direct_eis() {
         if crate::probe_ghost_readiness().check.status != crate::ReadinessStatus::Ready {
             return;
