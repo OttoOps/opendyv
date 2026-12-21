@@ -151,11 +151,12 @@ model provider.
 
 ## Ghost desktops
 
-**A ghost uses your real home directory.** In Phase 1, applications run
-as your user and can read or change files in `$HOME`. If an editor saves
-a file there, the edit survives shutdown. Only launch applications you
-trust. With `run` and `gui`, audio still uses your devices unless you pass
-`--no-audio`. With `mcp`, audio stays off unless you pass `--audio`.
+**A ghost uses your real home directory by default.** Concurrent ghosts
+have separate screens and input, but their applications run as your user.
+If an editor saves a file in `$HOME`, applications on your desktop and in
+other ghosts can read or change it. The edit survives shutdown. Only launch
+applications you trust. With `run` and `gui`, audio uses your devices unless
+you pass `--no-audio`. With `mcp`, audio stays off unless you pass `--audio`.
 The applications in an `opendyv fork` branch run confined, as
 [Fork branches](#fork-branches) describes.
 
@@ -187,12 +188,39 @@ conflicting profile or display options. It removes `OPENDYV_ACCESS_TOKEN`
 and `OPENDYV_ACCOUNT_ID` from the environment of the supervisor and its
 children. Those changes leave the application's access to your files intact.
 
-The supervisor runs in a systemd user scope when available and acts as
-a child subreaper so it can track applications that detach. On shutdown,
-opendyv stops the ghost processes and removes the session directory,
-including temporary profiles. If `SIGKILL` interrupts cleanup, the next
-ghost start checks the directory locks and recorded supervisor identities,
-stops abandoned sessions and removes their directories.
+### Ghost recovery
+
+Each ghost has its own supervisor and locked runtime directory. The
+supervisor runs in a separate systemd user scope when available and acts
+as a child subreaper so it can track applications that detach. On shutdown,
+opendyv stops that ghost's processes and removes its directory, including
+temporary profiles.
+
+If a client exits on `SIGKILL`, the next ghost you start under the same
+runtime root skips directories locked by live siblings or another cleanup.
+opendyv locks the abandoned directory and checks that any recorded systemd
+scope name matches that directory before it signals the scope. If the scope
+is unavailable, opendyv verifies the supervisor's process ID, start time
+and command line before signaling the supervisor directly.
+Recovery removes the abandoned process tree and directory while the
+other ghosts keep streaming and accepting input.
+
+### Concurrent session limits
+
+In [one run of the three-ghost isolation test](https://github.com/OttoOps/opendyv/pull/357),
+[per-ghost CPU time](platforms.md#resource-use-per-ghost) ranged from
+0.240 to 0.270 seconds of user plus system time. Peak sampled RSS ranged
+from 117.88 to 119.17 MiB per ghost. The Linux debug build streamed
+1280x720 H.264 on headless Sway without audio or external ICE servers.
+Before scripted input, the lab took 21 samples at 100 ms intervals over
+2.000 seconds. Each sample covered the client, supervisor shell, D-Bus
+daemon, Sway and lab target. The lab excluded the outer desktop and mock
+peers. Summing resident memory across processes can count shared pages
+more than once, and sampling can miss brief peaks.
+
+The [lab](validation-lab.md#ghost-isolation) uses local mock peers.
+We have not verified production Skydive's concurrent session limit per
+account or how concurrent sessions count against that account's rate limits.
 
 ## Fork branches
 
