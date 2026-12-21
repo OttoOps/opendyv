@@ -5386,7 +5386,7 @@ where
         std::future::pending().await
     };
     tokio::select! {
-        result = run_session_loop(
+        result = Box::pin(run_session_loop(
             session,
             executor,
             overlay,
@@ -5398,7 +5398,7 @@ where
             stdin_rx,
             config,
             shutdown,
-        ) => result,
+        )) => result,
         result = follow => result,
     }
 }
@@ -6171,7 +6171,8 @@ pub async fn run_with_hooks(
     shutdown: impl Future<Output = ShutdownReason>,
 ) -> Result<()> {
     let end = SessionEnd::default();
-    let result = start_session(opts, credentials, hooks, end.watch(shutdown), &end).await;
+    // Box both startup and run_session_loop so MCP commands fit on the Windows main thread stack.
+    let result = Box::pin(start_session(opts, credentials, hooks, end.watch(shutdown), &end)).await;
     end.finish(&result);
     result
 }
