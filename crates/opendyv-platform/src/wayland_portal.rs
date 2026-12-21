@@ -408,6 +408,23 @@ impl EisClient {
         Self::from_stream(stream, display, EIS_SETUP_TIMEOUT)
     }
 
+    pub(crate) fn ghost_user_key(&mut self, key: Key, pressed: bool) -> Result<(), PlatformError> {
+        if !pressed {
+            if !self.pressed_keys.contains_key(&key) {
+                return self.prepare_for_input(&|| false);
+            }
+            return self.key(key, Direction::Release);
+        }
+        self.prepare_for_input(&|| false)?;
+        self.press_key(key, &|| false, |client, keyboard| {
+            if !matches!(client.keyboards.get(keyboard), Some(KeyboardKeymap::Valid(_))) {
+                return Err(PlatformError::Input("ghost keyboard has no usable keymap".into()));
+            }
+            // The ghost installs a fixed US keymap. A user's A key stays A under Caps Lock.
+            evdev_for_key(key)
+        })
+    }
+
     pub(crate) fn release_ghost_input(&mut self) -> Result<(), PlatformError> {
         for button in self.pressed_buttons.keys().copied().collect::<Vec<_>>() {
             self.button(button, Direction::Release)?;
@@ -1218,6 +1235,53 @@ impl EisClient {
         self.flush_input(guard)
     }
 
+    fn active_keyboard(&self) -> Result<(ei::Device, ei::Keyboard), PlatformError> {
+        let (device, keyboard, _) = self
+            .active_device_with::<ei::Keyboard>()
+            .ok_or_else(|| PlatformError::Input("no active EIS keyboard device available".into()))?;
+        if !keyboard.is_alive() {
+            return Err(PlatformError::Input("EIS keyboard interface is no longer alive".into()));
+        }
+        Ok((device, keyboard))
+    }
+
+    fn press_key(
+        &mut self,
+        key: Key,
+        guard: &dyn InputGuard,
+        resolve: impl FnOnce(&Self, &ei::Keyboard) -> Result<EvdevKey, PlatformError>,
+    ) -> Result<(), PlatformError> {
+        if let Some((rec_dev, rec_kbd, _)) = self.pressed_keys.get(&key)
+            && self.is_emulating(rec_dev, rec_kbd)
+        {
+            // Repeated hold for an already-held key is idempotent and preserves the original
+            // `(device, keyboard, evdev_code)` recorded at first press across layout switches.
+            return Ok(());
+        }
+
+        self.wait_for_first_keyboard(guard)?;
+        let (device, keyboard) = self.active_keyboard()?;
+        let is_shift_key = matches!(key, Key::Shift | Key::LShift | Key::RShift);
+        self.before_step(&device, &keyboard, guard)?;
+        let mapped = resolve(self, &keyboard)?;
+        if mapped.needs_shift && !self.shift_held {
+            return Err(PlatformError::Input(format!(
+                "cannot hold shifted key {key:?} directly on Wayland EIS; hold 'shift' separately"
+            )));
+        }
+        guard.check_cancelled()?;
+        self.press_key_frame(&device, &keyboard, mapped.code, is_shift_key);
+        self.flush_input(guard)?;
+        self.pressed_keys.insert(key, (device, keyboard, mapped.code));
+        // Clear any stale pause invalidation for this key so a fresh hold created after
+        // pause+resume cannot be erased on the next `take_invalidated_holds()`.
+        self.invalidated_holds.keys.retain(|&k| k != key);
+        if is_shift_key {
+            self.shift_held = true;
+        }
+        Ok(())
+    }
+
     fn press_key_frame(&mut self, device: &ei::Device, keyboard: &ei::Keyboard, code: u32, is_shift: bool) {
         if is_shift && let Some(KeyboardKeymap::Valid(state)) = self.keyboards.get_mut(keyboard) {
             // EIS reports aggregate Shift. Pressing the other Shift need not generate a modifier update.
@@ -1504,47 +1568,12 @@ impl InputDriver for EisClient {
             return Ok(());
         }
 
-        if direction == Direction::Press
-            && let Some((rec_dev, rec_kbd, _)) = self.pressed_keys.get(&key)
-            && self.is_emulating(rec_dev, rec_kbd)
-        {
-            // Repeated hold for an already-held key is idempotent and preserves the original
-            // `(device, keyboard, evdev_code)` recorded at first press across layout switches.
-            return Ok(());
-        }
-
-        if direction != Direction::Release {
-            self.wait_for_first_keyboard(guard)?;
-        }
-        let (device, keyboard, _) = self
-            .active_device_with::<ei::Keyboard>()
-            .ok_or_else(|| PlatformError::Input("no active EIS keyboard device available".into()))?;
-        if !keyboard.is_alive() {
-            return Err(PlatformError::Input("EIS keyboard interface is no longer alive".into()));
-        }
-
         match direction {
             Direction::Press => {
-                self.before_step(&device, &keyboard, guard)?;
-                let mapped = self.resolve_key_for_keyboard(&keyboard, key, false)?;
-                if mapped.needs_shift && !self.shift_held {
-                    return Err(PlatformError::Input(format!(
-                        "cannot hold shifted key {key:?} directly on Wayland EIS; hold 'shift' separately"
-                    )));
-                }
-                guard.check_cancelled()?;
-                self.press_key_frame(&device, &keyboard, mapped.code, is_shift_key);
-                self.flush_input(guard)?;
-                self.pressed_keys.insert(key, (device, keyboard, mapped.code));
-                // Clear any stale pause invalidation for this key so a fresh hold created after
-                // pause+resume cannot be erased on the next `take_invalidated_holds()`.
-                self.invalidated_holds.keys.retain(|&k| k != key);
-                if is_shift_key {
-                    self.shift_held = true;
-                }
-                Ok(())
+                self.press_key(key, guard, |client, keyboard| client.resolve_key_for_keyboard(keyboard, key, false))
             }
             Direction::Release => {
+                let (device, keyboard) = self.active_keyboard()?;
                 let mapped = self.resolve_key_for_keyboard(&keyboard, key, false)?;
                 self.release_key_frame(&device, &keyboard, mapped.code, is_shift_key);
                 self.flush()?;
@@ -1554,6 +1583,8 @@ impl InputDriver for EisClient {
                 Ok(())
             }
             Direction::Click => {
+                self.wait_for_first_keyboard(guard)?;
+                let (device, keyboard) = self.active_keyboard()?;
                 self.click_key(&device, &keyboard, key, false, guard)?;
                 if is_shift_key {
                     self.shift_held = false;

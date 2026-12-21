@@ -70,8 +70,32 @@ enum Hold {
     Button(u32),
 }
 
+struct EisKeyboard {
+    connection: reis::request::Connection,
+    keyboard: eis::Keyboard,
+}
+
+impl EisKeyboard {
+    fn update(&self, (depressed, latched, locked, group): (u32, u32, u32, u32)) -> bool {
+        self.connection.with_next_serial(|serial| {
+            if self.keyboard.is_alive() {
+                self.keyboard.modifiers(serial, depressed, locked, latched, group);
+            }
+        });
+        if let Err(err) = self.connection.flush() {
+            // A closing peer can still have StopEmulating and Disconnect queued for us.
+            if !matches!(io::Error::from(err).kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
+                self.connection.disconnected(reis::ei::connection::DisconnectReason::Disconnected, None);
+            }
+            return false;
+        }
+        self.keyboard.is_alive()
+    }
+}
+
 pub struct VirtualInput {
     holds: HashMap<Hold, HashSet<usize>>,
+    keyboards: HashMap<usize, EisKeyboard>,
     size: (u32, u32),
     queue: EventQueue<Globals>,
     pointer: ZwlrVirtualPointerV1,
@@ -114,6 +138,7 @@ impl VirtualInput {
         Ok((
             Self {
                 holds: HashMap::new(),
+                keyboards: HashMap::new(),
                 size,
                 queue,
                 pointer,
@@ -149,13 +174,22 @@ impl VirtualInput {
             let Some(owners) = self.holds.get_mut(&hold) else {
                 return Ok(());
             };
-            if !owners.remove(&session) || !owners.is_empty() {
+            if !owners.remove(&session) {
+                return Ok(());
+            }
+            if !owners.is_empty() {
+                // The sender may have cleared Shift locally while another client still holds it.
+                if matches!(hold, Hold::Key(_))
+                    && let Some(keyboard) = self.keyboards.get(&session)
+                {
+                    keyboard.update(self.last_mods);
+                }
                 return Ok(());
             }
             self.holds.remove(&hold);
         }
         match hold {
-            Hold::Key(code) => self.key_evdev(code, pressed).map(|_| ()),
+            Hold::Key(code) => self.key_evdev(code, pressed),
             Hold::Button(code) => self.button_evdev(code, pressed),
         }
     }
@@ -175,7 +209,7 @@ impl VirtualInput {
         Ok(())
     }
 
-    fn key_evdev(&mut self, code: u32, pressed: bool) -> Result<(u32, u32, u32, u32)> {
+    fn key_evdev(&mut self, code: u32, pressed: bool) -> Result<()> {
         let dir = if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up };
         self.xkb_state.update_key(xkb::Keycode::new(code + 8), dir);
         self.keyboard.key(self.time(), code, u32::from(pressed));
@@ -188,9 +222,9 @@ impl VirtualInput {
         if mods != self.last_mods {
             self.last_mods = mods;
             self.keyboard.modifiers(mods.0, mods.1, mods.2, mods.3);
+            self.keyboards.retain(|_, keyboard| keyboard.update(mods));
         }
-        self.sync()?;
-        Ok(mods)
+        self.sync()
     }
 
     pub fn pointer_to(&mut self, x: f64, y: f64) -> Result<()> {
@@ -659,7 +693,6 @@ fn serve_eis_client(
     let _ = context.flush();
 
     let mut active_devices: Vec<reis::request::Device> = Vec::new();
-    let mut keyboard_device: Option<reis::request::Device> = None;
     let mut session_idx: Option<usize> = None;
     let drain_requested = Arc::new(AtomicBool::new(false));
 
@@ -672,11 +705,28 @@ fn serve_eis_client(
         }
     };
 
-    let release_device = |idx: Option<usize>, device: &reis::request::Device| -> Result<()> {
+    let resume_device = |session, device: &reis::request::Device, connection: &reis::request::Connection| {
+        device.resumed();
+        if let Some(keyboard) = device.interface::<eis::Keyboard>() {
+            let client = EisKeyboard { connection: connection.clone(), keyboard };
+            input.exec_interruptible(Duration::from_secs(2), stop, move |v| {
+                anyhow::ensure!(client.update(v.last_mods), "EIS keyboard disconnected");
+                v.keyboards.insert(session, client);
+                Ok(())
+            })?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let release_device = |idx: Option<usize>, device: &reis::request::Device, closed: bool| -> Result<()> {
         if let Some(session) = idx {
             let keyboard = device.interface::<eis::Keyboard>().is_some();
-            input
-                .exec_interruptible(Duration::from_secs(2), stop, move |v| v.release_holds(session, Some(keyboard)))?;
+            input.exec_interruptible(Duration::from_secs(2), stop, move |v| {
+                if keyboard && closed {
+                    v.keyboards.remove(&session);
+                }
+                v.release_holds(session, Some(keyboard))
+            })?;
         }
         Ok(())
     };
@@ -688,16 +738,18 @@ fn serve_eis_client(
             Ok(false) => continue,
             Err(_) => break,
         }
-        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if (pfd.revents & libc::POLLNVAL) != 0 {
             break;
         }
-        match context.read() {
+        // Closing with unread modifier events can report POLLERR alongside the final requests.
+        let reset = match context.read() {
             Ok(0) if (pfd.revents & libc::POLLHUP) != 0 => break,
             Ok(0) => continue,
-            Ok(_) => {}
+            Ok(_) => false,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => true,
             Err(_) => break,
-        }
+        };
 
         while let Some(res) = context.pending_request() {
             if stop.load(Ordering::Acquire) {
@@ -746,24 +798,21 @@ fn serve_eis_client(
                             }
                             let kbd_caps = caps & DeviceCapability::Keyboard;
                             if !kbd_caps.is_empty() {
-                                let km_file = File::open(keymap_path).ok();
+                                let Ok(km_file) = File::open(keymap_path) else { break 'outer };
                                 let dev = bind.seat.add_device(
                                     Some("lab-virtual-keyboard"),
                                     eis::device::DeviceType::Virtual,
                                     kbd_caps,
                                     |d| {
-                                        if let Some(ref f) = km_file
-                                            && let Some(kbd) = d.interface::<eis::Keyboard>()
-                                        {
-                                            kbd.keymap(eis::keyboard::KeymapType::Xkb, keymap_len, f.as_fd());
+                                        if let Some(kbd) = d.interface::<eis::Keyboard>() {
+                                            kbd.keymap(eis::keyboard::KeymapType::Xkb, keymap_len, km_file.as_fd());
                                         }
                                     },
                                 );
                                 record_device(session_idx, &dev, DeviceLifecycleEvent::Created);
-                                if dev.device().version() < 3 {
-                                    dev.resumed();
+                                if dev.device().version() < 3 && resume_device(idx, &dev, converter.handle()).is_err() {
+                                    break 'outer;
                                 }
-                                keyboard_device = Some(dev.clone());
                                 active_devices.push(dev);
                             }
                             let _ = context.flush();
@@ -771,7 +820,10 @@ fn serve_eis_client(
                     }
                     EisRequest::Ready(ready) => {
                         record_device(session_idx, &ready.device, DeviceLifecycleEvent::Ready);
-                        ready.device.resumed();
+                        let Some(session) = session_idx else { break 'outer };
+                        if resume_device(session, &ready.device, converter.handle()).is_err() {
+                            break 'outer;
+                        }
                         let _ = context.flush();
                     }
                     EisRequest::DeviceStartEmulating(ev) => {
@@ -779,13 +831,13 @@ fn serve_eis_client(
                     }
                     EisRequest::DeviceStopEmulating(ev) => {
                         record_device(session_idx, &ev.device, DeviceLifecycleEvent::StopEmulating);
-                        if release_device(session_idx, &ev.device).is_err() {
+                        if release_device(session_idx, &ev.device, false).is_err() {
                             break 'outer;
                         }
                     }
                     EisRequest::DeviceClosed(ev) => {
                         record_device(session_idx, &ev.device, DeviceLifecycleEvent::Closed);
-                        if release_device(session_idx, &ev.device).is_err() {
+                        if release_device(session_idx, &ev.device, true).is_err() {
                             break 'outer;
                         }
                     }
@@ -831,20 +883,13 @@ fn serve_eis_client(
                         let Some(session) = session_idx else { break 'outer };
                         let code = k.key;
                         let pressed = k.state == eis::keyboard::KeyState::Press;
-                        let Ok(mods) = input.exec_interruptible(Duration::from_secs(2), stop, move |v| {
-                            let before = v.last_mods;
-                            v.set_hold(session, Hold::Key(code), pressed)?;
-                            Ok((before != v.last_mods).then_some(v.last_mods))
-                        }) else {
-                            break 'outer;
-                        };
-                        if let Some(mods) = mods
-                            && let Some(ref kbd_dev) = keyboard_device
-                            && let Some(kbd) = kbd_dev.interface::<eis::Keyboard>()
+                        if input
+                            .exec_interruptible(Duration::from_secs(2), stop, move |v| {
+                                v.set_hold(session, Hold::Key(code), pressed)
+                            })
+                            .is_err()
                         {
-                            converter.handle().with_next_serial(|serial| {
-                                kbd.modifiers(serial, mods.0, mods.1, mods.2, mods.3);
-                            });
+                            break 'outer;
                         }
                     }
                     EisRequest::Disconnect => {
@@ -859,10 +904,14 @@ fn serve_eis_client(
                 }
             }
         }
+        if reset {
+            break;
+        }
         let _ = context.flush();
     }
     if let Some(session) = session_idx {
         let _ = input.exec_interruptible(Duration::from_secs(2), &AtomicBool::new(false), move |v| {
+            v.keyboards.remove(&session);
             v.release_holds(session, None)
         });
         let mut sessions = stats.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -937,10 +986,15 @@ mod tests {
             if abrupt {
                 cut.shutdown(std::net::Shutdown::Both).unwrap();
             }
+            drop(cut);
             drop(client);
             let (_, traces) = bridge.sync_snapshot(&mut Timeout, timeout).unwrap();
-            drop(cut);
             assert_eq!(traces.last().unwrap().disconnects, usize::from(!abrupt), "{traces:?}");
+            if !abrupt {
+                for events in traces.last().unwrap().devices.values() {
+                    assert_eq!(events.last(), Some(&DeviceLifecycleEvent::Closed), "{traces:?}");
+                }
+            }
             assert_eq!(state(), (false, false));
         }
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{GhostDesktop, GhostTarget, ReadinessStatus};
+use crate::{GhostDesktop, GhostTarget, ReadinessStatus, input::InputDriver, wayland_portal::EisClient};
 use wayland_client::WEnum;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -199,6 +199,64 @@ fn hand_back_and_drop_release_only_this_clients_holds() {
     queue.roundtrip(&mut receiver).unwrap();
     assert_eq!(receiver.keys, [(KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]);
     assert_eq!(receiver.buttons, [(BTN_RIGHT, true), (BTN_RIGHT, false), (BTN_LEFT, false)]);
+}
+
+#[test]
+fn agent_text_respects_caps_lock_after_hand_back_and_reconnect() {
+    if crate::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    let ghost = GhostDesktop::start(480, 320, false).unwrap();
+    let target = ghost.target();
+    let (mut queue, mut receiver) = receive_on(target);
+    let connect = || EisClient::connect_ghost(target.eis_socket(), target.display().clone()).unwrap();
+    let mut agent = connect();
+    let mut user = target.open_user_input(false).unwrap();
+    user.key("capslock", true).unwrap();
+    user.key("capslock", false).unwrap();
+    user.release_all().unwrap();
+    queue.roundtrip(&mut receiver).unwrap();
+    for client in [&mut agent, &mut connect()] {
+        receiver.keys.clear();
+        client.text("a").unwrap();
+        client.release_ghost_input().unwrap();
+        queue.roundtrip(&mut receiver).unwrap();
+        assert_eq!(receiver.keys, [(KEY_LEFTSHIFT, true), (KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]);
+    }
+    receiver.keys.clear();
+    user.key("a", true).unwrap();
+    user.key("a", false).unwrap();
+    user.release_all().unwrap();
+    queue.roundtrip(&mut receiver).unwrap();
+    assert_eq!(receiver.keys, [(KEY_A, true), (KEY_A, false)]);
+}
+
+#[test]
+fn agent_sees_shift_until_the_last_owner_releases_or_disconnects() {
+    if crate::probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    let ghost = GhostDesktop::start(480, 320, false).unwrap();
+    let target = ghost.target();
+    let drain = || ghost.bridge.as_ref().unwrap().drain_input(&mut Timeout, Duration::from_secs(3)).unwrap();
+    let mut agent = EisClient::connect_ghost(target.eis_socket(), target.display().clone()).unwrap();
+    let mut user = target.open_user_input(false).unwrap();
+    user.key("shift", true).unwrap();
+    drain();
+    assert!(agent.text("a").is_err());
+    drop(user);
+    drain();
+    agent.text("a").unwrap();
+
+    let mut user = target.open_user_input(false).unwrap();
+    agent.key(enigo::Key::Shift, enigo::Direction::Press).unwrap();
+    drain();
+    user.key("shift", true).unwrap();
+    drain();
+    agent.release_ghost_input().unwrap();
+    assert!(agent.text("a").is_err());
+    user.release_all().unwrap();
+    agent.text("a").unwrap();
 }
 
 #[test]
