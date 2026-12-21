@@ -51,6 +51,7 @@ dbus.workspace = true
 pipewire.workspace = true
 pulseaudio.workspace = true
 reis.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 wayland-client.workspace = true

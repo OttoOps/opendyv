@@ -35,7 +35,10 @@ pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize, list_displays, list_displays_detailed,
     primary_display, same_session_display,
 };
-pub use ghost::{GhostDesktop, GhostFrame, GhostInput, GhostPreview, GhostTarget, WriterPause};
+pub use ghost::{
+    GhostDesktop, GhostFrame, GhostHomeChange, GhostHomeChangeKind, GhostHomeReview, GhostInput, GhostPreview,
+    GhostTarget, WriterPause,
+};
 pub use input::{
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, ExecutorConfig, FOCUS_SETTLE, InputApproval,
     InputBackendKind, InputOutcome, InputPrivacy, detect_input_backend,

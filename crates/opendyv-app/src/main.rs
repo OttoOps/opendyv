@@ -2297,6 +2297,11 @@ mod tests {
                 remediation: vec!["Install sway on PATH".into()],
             },
             systemd_run: false,
+            cow_home: ReadinessCheck {
+                status: ReadinessStatus::Unavailable,
+                summary: "Missing bwrap".into(),
+                remediation: vec![],
+            },
         };
         let json_val = report.to_json();
         let json_str = serde_json::to_string_pretty(&json_val).unwrap();

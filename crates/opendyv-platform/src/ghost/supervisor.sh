@@ -7,7 +7,11 @@ bus_config=--session
 if [ "${2-}" = confined ]; then
     bus_config="--config-file=$1/dbus.conf"
 fi
-printf '%s\n' "$$"
+if [ "${2-}" = cow ]; then
+    printf 'cow\n'
+else
+    printf '%s\n' "$$"
+fi
 IFS= read -r start || exit 0
 [ "$start" = start ] || exit 1
 trap 'kill -STOP "$$"' PIPE

@@ -10,6 +10,8 @@ mod cgroup;
 #[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
+pub(crate) mod home;
+#[cfg(target_os = "linux")]
 mod launch;
 #[cfg(all(test, target_os = "linux"))]
 mod privacy_tests;
@@ -150,6 +152,55 @@ pub struct GhostInput {
     _bridge: bridge::EisBridge,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum GhostHomeChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct GhostHomeChange {
+    pub path: PathBuf,
+    pub kind: GhostHomeChangeKind,
+    pub directory: bool,
+}
+
+/// A stopped desktop's changes, relative to HOME. Dropping the review discards them.
+pub struct GhostHomeReview {
+    changes: Vec<GhostHomeChange>,
+    #[cfg(target_os = "linux")]
+    plan: home::Plan,
+    #[cfg(target_os = "linux")]
+    supervisor: supervisor::Supervisor,
+}
+
+impl GhostHomeReview {
+    pub fn changes(&self) -> &[GhostHomeChange] {
+        &self.changes
+    }
+
+    pub fn keep(self) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.plan.apply().map_err(ghost_error)?;
+            self.discard()
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+
+    pub fn discard(self) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut supervisor = self.supervisor;
+            supervisor.stop().map_err(ghost_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+}
+
 pub struct GhostDesktop {
     target: GhostTarget,
     #[cfg(target_os = "linux")]
@@ -177,6 +228,12 @@ impl GhostDesktop {
     pub fn start(_: u32, _: u32, _: bool) -> Result<Self, PlatformError> {
         Err(unsupported())
     }
+    pub fn start_cow_home(_: u32, _: u32, _: bool) -> Result<Self, PlatformError> {
+        Err(unsupported())
+    }
+    pub fn review_home(self) -> Result<GhostHomeReview, PlatformError> {
+        Err(unsupported())
+    }
     pub fn start_confined(_: u32, _: u32, _: &Path) -> Result<Self, PlatformError> {
         Err(unsupported())
     }
@@ -200,7 +257,19 @@ impl GhostDesktop {
 #[cfg(target_os = "linux")]
 impl GhostDesktop {
     pub fn start(width: u32, height: u32, dry_run: bool) -> Result<Self, PlatformError> {
-        Self::start_inner(width, height, dry_run, None).map_err(ghost_error)
+        Self::start_inner(width, height, dry_run, supervisor::Mode::Shared).map_err(ghost_error)
+    }
+
+    /// Mounts a private overlay at HOME for the supervisor and all its descendants.
+    pub fn start_cow_home(width: u32, height: u32, dry_run: bool) -> Result<Self, PlatformError> {
+        Self::start_inner(width, height, dry_run, supervisor::Mode::CowHome).map_err(ghost_error)
+    }
+
+    /// Stops all writers before scanning the overlay. Ordinary stop and drop always discard.
+    pub fn review_home(mut self) -> Result<GhostHomeReview, PlatformError> {
+        drop(self.bridge.take());
+        let plan = self.supervisor.review_home().map_err(ghost_error)?;
+        Ok(GhostHomeReview { changes: plan.changes(), plan, supervisor: self.supervisor })
     }
 
     pub fn reap_stale() -> Result<(), PlatformError> {
@@ -210,13 +279,11 @@ impl GhostDesktop {
     /// Starts a ghost whose applications can write only below `workspace` and their private ghost directory.
     /// Fails when the kernel cannot enforce that. Input stays closed until `open_input`.
     pub fn start_confined(width: u32, height: u32, workspace: &Path) -> Result<Self, PlatformError> {
-        Self::start_inner(width, height, true, Some(workspace)).map_err(ghost_error)
+        Self::start_inner(width, height, true, supervisor::Mode::Confined(workspace)).map_err(ghost_error)
     }
 
-    fn start_inner(width: u32, height: u32, dry_run: bool, writable: Option<&Path>) -> anyhow::Result<Self> {
-        let probe = crate::probe_ghost_readiness();
-        anyhow::ensure!(probe.check.status == crate::ReadinessStatus::Ready, "{}", probe.check.summary);
-        let (supervisor, target) = supervisor::Supervisor::start(width, height, writable)?;
+    fn start_inner(width: u32, height: u32, dry_run: bool, mode: supervisor::Mode<'_>) -> anyhow::Result<Self> {
+        let (supervisor, target) = supervisor::Supervisor::start(width, height, mode)?;
         let mut this = Self { target, bridge: None, supervisor };
         if !dry_run {
             this.bridge = Some(this.bridge()?);
