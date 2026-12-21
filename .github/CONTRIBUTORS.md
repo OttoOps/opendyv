@@ -10,6 +10,8 @@ Thank you to the people who build and maintain opendyv.
   by waiting for EIS input devices that arrive late.
 - kanalia7355 [made starting `pf` retry on ETXTBSY](https://github.com/OttoOps/opendyv/pull/321)
   to fix a flaky perfuncted test, and added `SpawnPreflight` safety rechecks and a regression test.
+- MzaGuille [diagnosed the MCP timeout](https://github.com/OttoOps/opendyv/issues/339)
+  and added [opt-in idle completion for Skydive tasks](https://github.com/OttoOps/opendyv/pull/344).
 
 ## Keeping this list current
 
