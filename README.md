@@ -120,7 +120,7 @@ binaries with a Developer ID and has Apple notarize them.
 | Area | Feature | Notes |
 |---|---|---|
 | Sessions | ✅ Linux sessions | Sign in, stream H.264 video and control the desktop on X11 or Wayland. The client rechecks the display layout before sending input. |
-| | 🆕 Ghost desktops | Skydive works in a [private Sway desktop](https://ottoops.com/opendyv/platforms.html#ghost-desktops) while you keep yours. See the [launch options](https://ottoops.com/opendyv/cli.html#ghost-desktop-options). Linux only. |
+| | ✅ Ghost desktops | On Linux, [#172](https://github.com/OttoOps/opendyv/issues/172) lets you run several [private Sway desktops](https://ottoops.com/opendyv/platforms.html#ghost-desktops) at once. Production Skydive's per-account concurrency and rate limits remain unverified. See the [launch options](https://ottoops.com/opendyv/cli.html#ghost-desktop-options). |
 | | 🚧 Fork sessions | 0.22 adds checkpoint, export and recovery of fork workspaces. You can start a fork once the branch runner, GUI and CLI land in [#156](https://github.com/OttoOps/opendyv/issues/156). |
 | | 🆕 App Lens | [`--app-lens` and `--workspace-lens`](https://ottoops.com/opendyv/cli.html#app-lens) share one app, window or workspace and refuse input outside it, on X11 and Sway. `--app-lens portal` shares one window watch-only on other Wayland desktops. |
 | Launcher | ✅ Launcher | Paste prompts on Wayland and preview streamed drawings and text labels. |
@@ -133,6 +133,7 @@ binaries with a Developer ID and has Apple notarize them.
 | Install | ✅ Linux packages | Choose a tarball, `.deb` or `.rpm`. [`opendyv update`](https://ottoops.com/opendyv/cli.html#opendyv-update) upgrades standalone binaries. |
 | | 🆕 Windows packages | The packaged (MSIX) client [opens an idle launcher in dry run](https://ottoops.com/opendyv/cli.html#opendyv-gui) from the Start menu, ready for the Store listing in [#198](https://github.com/OttoOps/opendyv/issues/198). |
 | Testing | ✅ Offline lab | CI runs [six scenarios](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) against a mock Skydive server on X11 and headless Wayland. |
+| | ✅ Ghost isolation | [`lab/container ghost`](https://ottoops.com/opendyv/validation-lab.html#ghost-isolation) streams three ghosts to separate mock peers and checks that two keep working after `SIGKILL` stops the third client. |
 | | 🗓️ Native Ubuntu | The [desktop checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) covers GNOME Wayland and native X11, but no results are recorded yet. |
 
 ### Up next
@@ -140,7 +141,7 @@ binaries with a Developer ID and has Apple notarize them.
 - 🗓️ [Epic #196](https://github.com/OttoOps/opendyv/issues/196): signed macOS and Windows releases, 4 sub-issues
 - 🗓️ [Epic #180](https://github.com/OttoOps/opendyv/issues/180): pre-encoder privacy firewall, 12 sub-issues (#181-#192)
 - 🚧 [#156](https://github.com/OttoOps/opendyv/issues/156): fork sessions, with the branch runner in [PR #204](https://github.com/OttoOps/opendyv/pull/204)
-- 🗓️ Ghost desktop follow-ups: input takeover [#170](https://github.com/OttoOps/opendyv/issues/170), copy-on-write home [#171](https://github.com/OttoOps/opendyv/issues/171), concurrent ghosts [#172](https://github.com/OttoOps/opendyv/issues/172)
+- 🗓️ Ghost desktop follow-ups include input takeover [#170](https://github.com/OttoOps/opendyv/issues/170) and copy-on-write home [#171](https://github.com/OttoOps/opendyv/issues/171)
 
 ## Contributing
 

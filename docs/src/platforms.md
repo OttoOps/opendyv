@@ -88,6 +88,45 @@ second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to
 See the [launch options](cli.md#ghost-desktop-options) and
 [which files a ghost can change](security.md#ghost-desktops).
 
+#### Concurrent ghost desktops
+
+Start `opendyv run --ghost` in a separate terminal for each desktop. Repeating
+`--launch` on one command starts several applications on the same desktop.
+Each ghost has its own headless Sway compositor, Wayland capture socket,
+D-Bus session bus and preview buffer. Each accepts input through its own
+EIS bridge unless you pass `--dry-run`.
+
+Stopping one session leaves the others running. If a client exits on
+`SIGKILL`, the next ghost you start under the same runtime root cleans up
+the abandoned processes and directory. Live siblings keep streaming and
+accepting input during [recovery](security.md#ghost-recovery).
+
+The [isolation test](validation-lab.md#ghost-isolation) uses local mock
+peers. We have not verified how many simultaneous sessions production
+Skydive allows per account or how it counts them against rate limits.
+
+#### Resource use per ghost
+
+In the [first run reported in PR #357](https://github.com/OttoOps/opendyv/pull/357),
+three Linux ghosts streamed 1280x720 H.264 video from headless Sway to
+separate local mock peers. The debug build ran without audio or external
+ICE servers. Before sending scripted input, the lab sampled all three
+process trees 21 times at 100 ms intervals over the same 2.000 seconds.
+
+| Ghost | User + system CPU time | Peak sampled RSS |
+| --- | ---: | ---: |
+| Red | 0.250 s | 117.88 MiB |
+| Green | 0.240 s | 119.17 MiB |
+| Blue | 0.270 s | 118.46 MiB |
+
+Each row covers `opendyv`, its `sh` supervisor, `dbus-daemon`, `sway` and
+the `opendyv-lab` target. The lab excludes the outer desktop and mock peers.
+CPU time is the increase in user and system time between the first and last
+samples. For each sample the lab sums the resident set sizes of the five
+processes and reports the largest sum as peak sampled RSS. The sum can
+count shared pages more than once, and the sampler can miss brief peaks.
+This run establishes neither a memory budget nor a limit on ghost count.
+
 ### Display server detection
 
 `opendyv` inspects `$XDG_SESSION_TYPE`, `$WAYLAND_DISPLAY` / `$WAYLAND_SOCKET`

@@ -11,9 +11,9 @@ account. A third desktop, [headless GNOME](#gnome-session) at 125%,
 checks the geometry, backends, portal capture and input that GNOME users
 get, the unsupported window-picker fallback, and the annotations the client
 draws on the screen and in the video.
-A separate [ghost isolation test](#ghost-isolation) runs two
-desktops at once, and the [fork comparison](#fork-comparison) runs three
-confined branches of one workspace beside the outer desktop. The
+The [ghost isolation test](#ghost-isolation) runs three ghosts beside
+an outer desktop. The [fork comparison](#fork-comparison) uses the same
+setup with three confined branches of one workspace. The
 [native Ubuntu checklist](#native-ubuntu-desktop-smoke-checklist) requires
 a separate pass on each desktop.
 
@@ -722,24 +722,41 @@ still stops the CLI.
 
 ## Ghost isolation
 
-`lab/container ghost` starts the Wayland session above as the outer
-desktop, with a fullscreen `opendyv-lab --invert` target. After the
-window gets focus, the runner marks its event log and hashes the screen.
-It runs `opendyv run --ghost --ghost-size 1280x720 --launch opendyv-lab`
-against the mock peer with a separate log for the ghost.
+`lab/container ghost` starts three `opendyv run --ghost` clients beside
+an outer Wayland desktop running `opendyv-lab --invert`. Each client
+streams 1280x720 H.264 video to its own local mock peer with
+`--no-audio --no-ice-servers`. Each `opendyv-lab` target flips a different
+color channel with `--flip-channel red`, `green` or `blue`. Each peer
+checks all 160 cells of every decoded frame against its own pattern.
 
-The runner checks the ghost's log for the live input sequence, including
-clicks, drags, scrolling, key presses and typed text. The peer checks all
-160 cells of every decoded H.264 frame against the ghost's colors. After
-each run, the outer screen hash must match the original, with no new
-input events or connections to the outer EIS bridge.
+Before sending input, the runner samples each client's Linux process tree
+21 times at 100 ms intervals. It reports the change in user plus system
+CPU time and the largest sum of resident memory in any one sample per
+ghost. The sum can count shared pages more than once and sampling can miss
+brief peaks. [PR #357](https://github.com/OttoOps/opendyv/pull/357) lists
+the processes and measurements for a debug build.
 
-After a clean stop, the runner starts another ghost and sends `SIGKILL`
-to the client once the peer receives video. It restarts with `--dry-run`
-and listens on the new ghost's EIS path while the peer sends input
-commands. The listener must receive no connections and the target must
-log no input. Both the clean stop and the restart must leave no ghost
-processes or session directories.
+The runner sends clicks, drags, scrolls, key presses and text to one
+ghost at a time. After each turn it waits for a marker in all three event
+logs so that a stray event on either sibling fails the test.
+
+The runner sends `SIGKILL` to the blue client and starts a replacement
+with `--dry-run`. Starting the replacement must remove blue's processes
+and runtime directory. The replacement streams video while the runner
+listens on its EIS path. The listener must receive no connections and
+the target must log no input.
+
+Red and green must keep their original process trees and deliver fresh
+frames. The runner sends `r` to red and `g` to green and checks that each
+key reaches only its target. Blue's peer must receive no more
+RTP packets after recovery. The runner waits for ICE failure and the
+video stream to close before it shuts down the mock peers.
+
+The outer desktop must keep its original screen hash and record zero input
+events and zero EIS connections. Teardown must leave no ghost processes or
+runtime directories. The test uses virtual input devices and local peers,
+so it does not exercise kernel `uinput`, interactive consent dialogs or
+production Skydive's per-account concurrency and rate limits.
 
 ## Fork comparison
 
