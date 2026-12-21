@@ -50,11 +50,15 @@ impl Target {
             Self::Live(channel) => base.flip_channel(channel),
             Self::DryRestart => base,
         };
-        MockPeer::inspecting_frames(Arc::new(move |frame| {
+        let peer = MockPeer::inspecting_frames(Arc::new(move |frame| {
             let comparison = compare_cells_tolerant(frame.rgb, &pattern, H264_CELL_TOLERANCE)?;
             ensure!(comparison.matches(), "{} frame {}: {comparison}", self.name(), frame.index);
             Ok(())
-        }))
+        }));
+        match self {
+            Self::Live(Channel::Blue) => peer.with_ice_failure_timeout(Duration::from_secs(2)),
+            _ => peer,
+        }
     }
 }
 
@@ -112,6 +116,11 @@ pub fn run(supervisor: &mut Supervisor, context: &Context) -> Result<()> {
         (context.say)("three live ghosts: each peer's input reached only its own target");
 
         let victim = ghosts.pop().unwrap();
+        let seen = victim.session.peer.observation();
+        ensure!(
+            !seen.connection_failed && seen.connection_state == Some(RTCPeerConnectionState::Connected),
+            "victim was not connected before SIGKILL"
+        );
         supervisor.kill_daemon(victim.pid, deadline(wait)?)?;
         ensure!(victim.dir.is_dir(), "missing stale directory after SIGKILL");
         ensure!(!children()?.is_disjoint(&victim.pids), "did not adopt the killed ghost's supervisor");
@@ -357,21 +366,12 @@ impl<'a> Ghost<'a> {
     }
 
     fn verify_disconnect(&self, supervisor: &mut Supervisor, packets: usize) -> Result<()> {
-        use RTCPeerConnectionState::{Closed, Disconnected, Failed};
-
-        let peer = self.session.peer;
-        supervisor.wait_for(self.session.wait, "killed ghost to disconnect", |_, _| {
-            let state = peer.observation().connection_state;
-            Ok(matches!(state, Some(Disconnected | Failed | Closed)).then_some(()))
-        })?;
-        self.session.runtime.block_on(async { tokio::time::timeout(self.session.wait, peer.shutdown()).await })?;
-        let seen = peer.observation();
-        ensure!(
-            seen.video[0].closed && seen.video[0].rtp_packets == packets,
-            "{} still streamed after recovery",
-            self.name
-        );
-        Ok(())
+        supervisor.wait_for(self.session.wait, "killed ghost to fail ICE and drain video", |_, _| {
+            let seen = self.session.peer.observation();
+            let video = &seen.video[0];
+            ensure!(video.rtp_packets == packets, "{} still streamed after recovery", self.name);
+            Ok((seen.connection_failed && seen.channel_closed && video.closed).then_some(()))
+        })
     }
 
     fn wait_gone(&self, supervisor: &mut Supervisor) -> Result<()> {
