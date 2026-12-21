@@ -255,12 +255,16 @@ jobs:
             gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" --jq '.[] | {login:.user.login,commit_id,state,body}' |
               jq -s --arg head "$head" '
                 def copilot_comment:
-                  if test("\\A\\s*Copilot was unable to review this pull request"; "i") then
-                    if test("insufficient remaining quota"; "i") then "THROTTLED" else "PENDING" end
-                  elif test("\\A\\s*((github )?copilot[: ]+)?(" +
-                    "not enough credits|out of credits|insufficient credits|credits exhausted|" +
-                    "(credit limit|usage limit|quota|rate[- ]?limit) (reached|exceeded|exhausted|hit)|" +
-                    "rate[- ]?limited|(http 429[: ]+)?too many requests|throttled)[.!]?\\s*\\z"; "i")
+                  ("not enough credits|out of credits|insufficient credits|credits exhausted|" +
+                   "(credit limit|usage limit|quota|rate[- ]?limit) (reached|exceeded|exhausted|hit)|" +
+                   "rate[- ]?limited|(http 429[: ]+)?too many requests|throttled") as $limit
+                  | capture("\\A\\s*(?<opening>[^.!?\\r\\n]*)").opening as $opening
+                  | if ($opening | test("^copilot (encountered an error and )?(was unable|wasn[\u0027\u2019]t able) " +
+                      "to review (this pull request|any files)\\b"; "i")) then
+                    if ($opening | test("\\b(insufficient remaining quota|reached (their |the |your )?quota limit|" +
+                        $limit + ")\\b"; "i"))
+                    then "THROTTLED" else "PENDING" end
+                  elif test("\\A\\s*((github )?copilot[: ]+)?(" + $limit + ")[.!]?\\s*\\z"; "i")
                   then "THROTTLED" else "COMMENTED" end;
                 {"coderabbitai[bot]":"CodeRabbit", "heydeer[bot]":"HeyDeer",
                  "chatgpt-codex-connector[bot]":"Codex", "copilot-pull-request-reviewer[bot]":"Copilot"} as $bots

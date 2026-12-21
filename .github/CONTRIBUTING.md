@@ -477,8 +477,11 @@ this fallback.
   `@codex review` to ask again.
 - `copilot`: [GitHub Copilot code review](https://docs.github.com/en/copilot/using-github-copilot/code-review/using-copilot-code-review)
   posts its review as `copilot-pull-request-reviewer[bot]`. A submitted comment
-  review passes unless it reports a service limit or Copilot still requests
-  changes. A standalone service notice leaves an earlier pass in place.
+  review passes unless Copilot still requests changes. A notice that
+  Copilot could not review the pull request or any files leaves an earlier
+  verdict in place. Without one, errors and file-count limits leave the
+  gate waiting. Only an explicit service limit in the opening sentence
+  of a failure notice or a standalone limit message counts as throttling.
   A review discussing rate limits still counts. Pending and dismissed
   reviews supply no pass.
 
