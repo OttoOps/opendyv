@@ -378,7 +378,8 @@ Merging into `main` needs the `ai-review` status to pass. The `ai-review gate`
 workflow evaluates the head commit on each push. The status stays pending
 until a supported reviewer accepts or rejects the commit. One pass suffices
 unless any reviewer rejects it. The workflow passes release pull requests
-from `ottoops-release-bot`, whose changes were reviewed before they merged.
+from `ottoops-release-bot`, whose changes were reviewed before they merged,
+and pull requests opened by Dependabot, which need no AI review.
 When the reviewer is unavailable, a maintainer adds the
 `ai-review-skip` label to pass the check, or, on a pull request from a fork,
 comments `/ai-review skip`.
