@@ -27,6 +27,184 @@ fn failed_cleanup_surfaces_alongside_the_session_result() {
     assert!(error.contains("launch failed") && error.contains("runtime directory"));
 }
 
+#[test]
+fn ghost_lifecycle_leaves_the_runtime_free_to_poll_siblings() {
+    async fn queued<F: Future>(operation: F) -> (Pin<Box<F>>, std::sync::mpsc::Sender<()>) {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || blocked.recv_timeout(WAIT));
+        let mut operation = Box::pin(operation);
+        tokio::select! {
+            biased;
+            _ = &mut operation => panic!("ghost lifecycle completed inline while the blocking pool was busy"),
+            _ = std::future::ready(()) => {}
+        }
+        (operation, release)
+    }
+
+    async fn yields<T>(operation: impl Future<Output = T>) -> T {
+        let (operation, release) = queued(operation).await;
+        release.send(()).unwrap();
+        operation.await
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let started = yields(SessionGhost::start((480, 320), true)).await;
+        if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+            assert!(started.is_err());
+            return;
+        }
+        let mut ghost = started.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("opendyv-lab");
+        fs::write(&app, "#!/bin/sh\ntouch \"$1\"\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = |name| Box::new([app.display().to_string(), dir.path().join(name).display().to_string()]);
+        yields(ghost.launch(args("started"))).await.unwrap();
+        yields(ghost.stop()).await.unwrap();
+        assert!(dir.path().join("started").exists());
+
+        let mut ghost = SessionGhost::start((480, 320), true).await.unwrap();
+        let runtime = ghost.target().wayland_socket().parent().unwrap().to_owned();
+        let (launch, release) = queued(ghost.launch(args("cancelled"))).await;
+        drop(launch);
+        drop(ghost);
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(!runtime.exists());
+        assert!(!dir.path().join("cancelled").exists());
+    });
+}
+
+struct ConcurrentSession {
+    peer: MockPeer,
+    server: MockServer,
+    policy: crate::preferences::LauncherSlot,
+    preview: GhostPreview,
+    marker: PathBuf,
+    input: mpsc::Sender<StdinLine>,
+    run: tokio::task::JoinHandle<Result<()>>,
+}
+
+#[tokio::test]
+async fn concurrent_ghosts_route_video_and_keys_to_independent_peers() {
+    if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
+        return;
+    }
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(WAIT * 2, local.run_until(concurrent_sessions())).await.unwrap();
+}
+
+async fn concurrent_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("opendyv-lab");
+    fs::write(
+        &app,
+        r#"#!/bin/sh
+set -eu
+swaymsg -s "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 'bindsym F1 workspace 11; bindsym F2 workspace 12; bindsym F3 workspace 13'
+printf %s "$XDG_RUNTIME_DIR" > "$1"
+exec sleep 60
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut sessions = Vec::new();
+    let mut template = None;
+    for (index, width) in [480, 512, 544].into_iter().enumerate() {
+        let peer = MockPeer::inspecting_frames(Arc::new(move |frame| {
+            ensure!((frame.width, frame.height) == (width, 320), "foreign ghost frame");
+            Ok(())
+        }));
+        let server =
+            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let mut opts = template.get_or_insert_with(|| options(&server, Some("480x320"))).clone();
+        opts.signaling_url = Some(server.signaling_url());
+        let policy = Arc::new(std::sync::OnceLock::new());
+        opts.privacy.launcher_policy = Some(policy.clone());
+        let ghost = opts.ghost.as_mut().unwrap();
+        ghost.size.0 = width as u32;
+        let preview = ghost.preview.clone();
+        let marker = dir.path().join(index.to_string());
+        ghost.launch.push(Box::new([app.display().to_string(), marker.display().to_string()]));
+        let (tx, input) = mpsc::channel(1);
+        let hooks = SessionHooks {
+            confirm: None,
+            quiet_stdout: true,
+            overlay: Arc::default(),
+            input,
+            observe: Arc::new(|_| {}),
+        };
+        let run = tokio::task::spawn_local(run_with_hooks(
+            opts,
+            async { Ok(synthetic_creds()) },
+            Some(hooks),
+            std::future::pending(),
+        ));
+        sessions.push(ConcurrentSession { peer, server, policy, preview, marker, input: tx, run });
+    }
+    let mut runtimes = HashSet::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let ConcurrentSession { peer, preview, marker, run, .. } = session;
+        let seen = peer.wait_until(WAIT, |o| o.video.iter().any(|v| v.frames > 0)).await.unwrap();
+        assert!(!run.is_finished());
+        assert_eq!(seen.video[0].dimensions, Some((480 + index * 32, 320)));
+        assert_eq!(preview.latest().unwrap().width, 480 + index as u32 * 32);
+        let runtime = PathBuf::from(fs::read_to_string(marker).unwrap());
+        assert!(runtime.join("bus").exists() && runtime.join("eis").exists());
+        assert!(runtimes.insert(runtime));
+    }
+    for (index, session) in sessions.iter().enumerate() {
+        let peer = &session.peer;
+        let key = format!("press F{}", index + 1);
+        peer.act(vec![PeerAction::commands(1, vec![ready_update("key", parse_dsl_line(&key).unwrap())])])
+            .await
+            .unwrap();
+        let seen = peer.wait_until(WAIT, |o| !o.command_result_messages.is_empty()).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&seen.command_result_messages[0]).unwrap();
+        assert_eq!(result["results"][0]["status"], "succeeded", "{result}");
+        let target = session.policy.get().unwrap();
+        target.set_watching_windows(true);
+        let workspace = (11 + index).to_string();
+        while !target
+            .provider
+            .latest_windows()
+            .is_some_and(|s| s.shown_workspaces().iter().any(|w| w.name == workspace))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        target.set_watching_windows(false);
+        for (other, sibling) in sessions.iter().enumerate() {
+            let policy = sibling.policy.get().unwrap();
+            let expected = if other <= index { 11 + other } else { 1 }.to_string();
+            let after = Instant::now();
+            policy.wake_windows();
+            loop {
+                if let Some(snapshot) = policy.provider.latest_windows()
+                    && snapshot.taken_at() >= after
+                {
+                    assert_eq!(snapshot.shown_workspaces().len(), 1, "{snapshot:?}");
+                    assert_eq!(snapshot.shown_workspaces()[0].name, expected);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    for ConcurrentSession { peer, server, marker, input, run, .. } in sessions {
+        let runtime = PathBuf::from(fs::read_to_string(marker).unwrap());
+        assert!(runtime.exists());
+        input.send(StdinLine::now("/quit")).await.unwrap();
+        run.await.unwrap().unwrap();
+        assert!(!runtime.exists());
+        peer.shutdown().await;
+        server.shutdown().await;
+        for track in peer.observation().video {
+            assert_eq!(track.error_count, 0, "{:?}", track.errors);
+        }
+    }
+}
+
 #[tokio::test]
 async fn failed_launch_never_connects() {
     if probe_ghost_readiness().check.status != ReadinessStatus::Ready {
@@ -165,6 +343,11 @@ exec sleep 60
         assert_eq!(result.is_err(), exit == "error", "{exit}: {result:?}");
     }
     drop(run);
+    if exit == "drop" {
+        while runtime.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     assert!(!runtime.exists(), "ghost survived {exit}");
     peer.shutdown().await;
     server.shutdown().await;

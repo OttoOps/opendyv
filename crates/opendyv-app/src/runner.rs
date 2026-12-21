@@ -58,13 +58,23 @@ const MAX_LOCAL_CONFIRMATIONS: usize = 8;
 /// Offset in milliseconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
-#[derive(Clone)]
 pub struct GhostOptions {
     pub size: (u32, u32),
     pub launch: Vec<Box<[String]>>,
     pub preview: GhostPreview,
     /// Drive a ghost the caller started, launched and will stop.
     pub attached: Option<GhostTarget>,
+}
+
+impl Clone for GhostOptions {
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            launch: self.launch.clone(),
+            preview: GhostPreview::default(),
+            attached: self.attached.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -6209,10 +6219,10 @@ async fn run_authenticated(
             ensure!(ghost.launch.is_empty(), "an attached ghost desktop launches its own applications");
             run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording, end).await?;
         } else {
-            let mut desktop = GhostDesktop::start(ghost.size.0, ghost.size.1, opts.dry_run)?;
+            let mut desktop = SessionGhost::start(ghost.size, opts.dry_run).await?;
             let ghost = Some((Some(&mut desktop), ghost));
             let result = run_on_desktop(opts, creds, target, hooks, shutdown, ghost, &mut recording, end).await;
-            finish_ghost(result, desktop.stop())?;
+            finish_ghost(result, desktop.stop().await)?;
         }
     } else {
         run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording, end).await?;
@@ -6297,6 +6307,59 @@ fn screen_overlay<W>(
     }
 }
 
+struct SessionGhost(Option<GhostDesktop>);
+
+impl SessionGhost {
+    async fn run_if_active<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        let (reply, response) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            if !reply.is_closed() {
+                let _ = reply.send(work());
+            }
+        });
+        response.await.context("ghost worker stopped")
+    }
+
+    async fn start((width, height): (u32, u32), dry_run: bool) -> Result<Self> {
+        let ghost =
+            Self::run_if_active(move || GhostDesktop::start(width, height, dry_run).map(|desktop| Self(Some(desktop))))
+                .await??;
+        Ok(ghost)
+    }
+
+    fn target(&self) -> &GhostTarget {
+        self.0.as_ref().expect("ghost ready").target()
+    }
+
+    async fn launch(&mut self, argv: Box<[String]>) -> Result<()> {
+        let mut desktop = self.0.take().expect("ghost ready");
+        let (ghost, result) = Self::run_if_active(move || {
+            let result = desktop.launch(&argv);
+            (Self(Some(desktop)), result)
+        })
+        .await?;
+        *self = ghost;
+        Ok(result?)
+    }
+
+    async fn stop(mut self) -> Result<(), PlatformError> {
+        let Some(desktop) = self.0.take() else { return Ok(()) };
+        tokio::task::spawn_blocking(move || desktop.stop())
+            .await
+            .map_err(|err| PlatformError::Ghost(err.to_string()))?
+    }
+}
+
+impl Drop for SessionGhost {
+    fn drop(&mut self) {
+        if let Some(desktop) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(desktop));
+        }
+    }
+}
+
 fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Result<()> {
     match (session, cleanup) {
         (result, Ok(())) => result,
@@ -6312,7 +6375,7 @@ async fn run_on_desktop(
     target: ResolvedTarget,
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
-    ghost: Option<(Option<&mut GhostDesktop>, GhostOptions)>,
+    ghost: Option<(Option<&mut SessionGhost>, GhostOptions)>,
     recording: &mut Option<crate::procedure::SessionTrace>,
     end: &SessionEnd,
 ) -> Result<()> {
@@ -6390,13 +6453,13 @@ async fn run_on_desktop(
     };
     config.privacy = Some(privacy.input(fps));
     if let Some((desktop, launch)) = launcher {
-        for (i, argv) in launch.iter().enumerate() {
+        for (i, argv) in launch.into_iter().enumerate() {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
                 _ = tokio::task::yield_now() => {}
             }
-            desktop.launch(argv).map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
+            desktop.launch(argv).await.map_err(|err| anyhow!("--launch #{} failed: {err}", i + 1))?;
         }
     }
     if let Some(resolved) = &deferred_lens
