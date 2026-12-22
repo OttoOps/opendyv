@@ -1,0 +1,140 @@
+name: release build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build
+        type: string
+        required: true
+      version:
+        description: Version in that commit's Cargo.toml
+        type: string
+        required: true
+      targets:
+        description: JSON list of target, os and artifact names from release_targets.py
+        type: string
+        required: true
+      retention-days:
+        description: Days to keep the archives, or 0 for the repository's default
+        type: number
+        default: 0
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ inputs.version }}
+      ARCHIVE: opendyv-${{ inputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)
+        if: runner.os == 'Linux'
+        run: .github/scripts/retry.sh bash .cargo-lane/golden-setup.sh
+
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore the dependencies built on main
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
+
+      - name: Locate the binary
+        run: |
+          case "$TARGET" in
+            *-windows-*) echo "BIN=target/$TARGET/dist/opendyv.exe" >> "$GITHUB_ENV" ;;
+            *) echo "BIN=target/$TARGET/dist/opendyv" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: The binary runs and reports the version
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: test "$("$BIN" --version)" = "opendyv $VERSION"
+
+      - name: The cross-built binary is x86_64
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: test "$(lipo -archs "$BIN")" = x86_64
+
+      - name: The entitlements sign and run under the hardened runtime
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          plutil -lint packaging/macos/opendyv.entitlements
+          copy="$RUNNER_TEMP/hardened/opendyv"
+          mkdir -p "$(dirname "$copy")"
+          cp "$BIN" "$copy"
+          codesign --force --sign - --options runtime --identifier com.ottoops.opendyv \
+            --entitlements packaging/macos/opendyv.entitlements "$copy"
+          test "$("$copy" --version)" = "opendyv $VERSION"
+
+      - name: macOS signing happens on tags
+        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/v')
+        run: echo "::notice title=macOS signing skipped::$ARCHIVE holds an unsigned binary. The sign-macos job signs and notarizes the macOS builds on v* tags only, in the macos-signing environment."
+
+      - name: Build and verify Debian and RPM packages
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          .github/scripts/retry.sh sudo apt-get install -y dpkg-dev rpm cpio
+          bash .github/scripts/package-linux.sh
+
+      - name: Test the portable signing policy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/test-signature.ps1
+
+      - name: Pack and validate a disposable Microsoft Store package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/build-msix.ps1 -Binary $env:BIN -Version $env:VERSION -Output "$PWD/store.msix"
+
+      - name: Package archives
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          mkdir -p "dist/$ARCHIVE"/{docs,assets,.github}
+          cp "$BIN" README.md LICENSE NOTICE "dist/$ARCHIVE/"
+          cp docs/protocol.md "dist/$ARCHIVE/docs/"
+          cp assets/banner.jpg assets/icon.png assets/icon.svg "dist/$ARCHIVE/assets/"
+          cp .github/{CONTRIBUTING,CONTRIBUTORS,SECURITY,CODE_OF_CONDUCT}.md "dist/$ARCHIVE/.github/"
+          cd dist
+          case "$TARGET" in
+            *-windows-*) 7z a -tzip "$ARCHIVE.zip" "$ARCHIVE" ;;
+            *) tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE" ;;
+          esac
+
+      - name: Check the packaged Windows executable
+        if: runner.os == 'Windows'
+        run: python .github/scripts/check_windows_release.py "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ env.ARCHIVE }}.*
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

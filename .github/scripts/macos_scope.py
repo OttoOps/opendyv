@@ -16,9 +16,11 @@ from pathlib import Path
 MACOS_PATHS = {
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
+    ".github/workflows/release-build.yml",
     ".github/scripts/macos_scope.py",
     ".github/scripts/retry.sh",
     ".github/actions/install-rust/action.yml",
+    ".github/scripts/release_targets.py",
 }
 
 MACOS_NAME_RE = re.compile(r"macos|darwin|apple|launchd|\.plist$", re.IGNORECASE)
