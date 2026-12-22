@@ -71,6 +71,10 @@ ThinLTO bottleneck with zero runtime regression:
    (with explicit `RELEASE_AHEAD_PUSH: ${{ github.sha }}`) and upload the
    `release-tree-<tree>` marker inside `release-pr`, removing the
    `plan-release-build` and `release-build-ready` jobs from `release-plz.yml`.
+   Planning, the marker, `release-build` and `dist-cache` still run when the
+   release-plz refresh fails, as they did in separate jobs. The `release-pr`
+   job still reports the failure, and `find` accepts a build that such a job
+   planned once its marker exists.
    Update `release_ahead.py` to scan `release-plz-*` branches newest-first,
    fail fast on an incompatible tree marker, expired artifacts, or completed
    jobs missing their archive, ignore skipped `dist-cache` jobs when checking

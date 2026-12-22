@@ -134,7 +134,7 @@ def find() -> dict[str, str]:
         jobs = api(f"{repo}/runs/{run['id']}/jobs?per_page=100")["jobs"]
         builds = [job for job in jobs if job["name"].startswith(BUILD_JOBS)]
         pr_jobs = [job for job in jobs if job["name"] == PR_JOB]
-        lost = [job["name"] for job in [*pr_jobs, *builds] if job["conclusion"] in LOST]
+        lost = [job["name"] for job in builds if job["conclusion"] in LOST]
         if lost:
             say(f"{run['html_url']} is not building this tree {lost}")
             return {}
@@ -151,10 +151,8 @@ def find() -> dict[str, str]:
             if marker in usable
             else []
         )
-        pr_done_without_marker = (
-            marker not in usable
-            and not builds
-            and any(job.get("status") == "completed" for job in pr_jobs)
+        pr_done_without_marker = marker not in usable and any(
+            job.get("status") == "completed" for job in pr_jobs
         )
         if run["status"] == "completed" or missing_done or pr_done_without_marker:
             # Re-read artifacts once in case an upload finished between the
