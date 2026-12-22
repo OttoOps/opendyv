@@ -78,18 +78,19 @@ jobs:
           --forge github
       - name: Find the release commit on top of this push
         id: plan
+        if: "!cancelled()"
         env:
           RELEASE_AHEAD_PUSH: ${{ github.sha }}
         run: |
           python3 -B .github/scripts/release_ahead.py plan >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
       - name: Record the planned release tree
-        if: steps.plan.outputs.tree != ''
+        if: "!cancelled() && steps.plan.outputs.tree != ''"
         env:
           TREE: ${{ steps.plan.outputs.tree }}
         run: echo "$TREE" > "$RUNNER_TEMP/tree.txt"
       - uses: actions/upload-artifact@v7
-        if: steps.plan.outputs.tree != ''
+        if: "!cancelled() && steps.plan.outputs.tree != ''"
         with:
           name: release-tree-${{ steps.plan.outputs.tree }}
           path: ${{ runner.temp }}/tree.txt
@@ -100,7 +101,7 @@ jobs:
   release-build:
     name: release build
     needs: release-pr
-    if: needs.release-pr.outputs.ref != ''
+    if: "!cancelled() && needs.release-pr.outputs.ref != ''"
     concurrency:
       group: release-build-${{ needs.release-pr.outputs.version || github.run_id }}
       cancel-in-progress: true
@@ -116,7 +117,7 @@ jobs:
   dist-cache:
     name: dist cache (${{ matrix.target }})
     needs: release-pr
-    if: needs.release-pr.outputs.targets != '' && needs.release-pr.outputs.ref == ''
+    if: "!cancelled() && needs.release-pr.outputs.targets != '' && needs.release-pr.outputs.ref == ''"
     concurrency:
       group: dist-cache-${{ matrix.target }}
     permissions:

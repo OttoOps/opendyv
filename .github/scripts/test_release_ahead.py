@@ -216,6 +216,30 @@ class TestFind(ReleaseRepo):
         self.assertEqual(self.find(state), {})
         self.assertEqual(self.sleeps, 0)
 
+    def test_fails_fast_when_release_pr_failed_to_upload_the_marker(self) -> None:
+        state = {
+            "run": self.run_state("in_progress"),
+            "jobs": [
+                self.job("release PR", "failure"),
+                self.job("release build / build (x86_64-unknown-linux-gnu)", None),
+            ],
+        }
+        self.assertEqual(self.find(state), {})
+        self.assertEqual(self.sleeps, 0)
+
+    def test_waits_for_a_planned_build_after_the_release_pr_refresh_failed(self) -> None:
+        building = {
+            "run": self.run_state("in_progress"),
+            "artifacts": self.held(self.marker),
+            "jobs": [
+                self.job("release PR", "failure"),
+                self.job("release build / build (x86_64-unknown-linux-gnu)", None),
+            ],
+        }
+        done = {"run": self.run_state("in_progress"), "artifacts": self.held(self.marker, *self.archives)}
+        self.assertEqual(self.find(building, done), {"run": "7"})
+        self.assertEqual(self.sleeps, 1)
+
     def test_a_failed_or_cancelled_target(self) -> None:
         for conclusion in ("failure", "cancelled", "timed_out"):
             jobs = [self.job("release build / build (a)", None), self.job("release build / build (b)", conclusion)]
@@ -378,6 +402,21 @@ class TestWorkflowGraph(unittest.TestCase):
             text.index("./.github/actions/setup-windows-linker"),
             text.index("Swatinem/rust-cache@v2"),
         )
+
+    def test_a_failed_release_pr_refresh_still_plans_and_warms_the_cache(self) -> None:
+        text = (WORKFLOWS / "release-plz.yml").read_text(encoding="utf-8")
+        release_pr = text[text.index("\n  release-pr:") : text.index("\n  release-build:")]
+        self.assertNotIn("continue-on-error", release_pr)
+        refresh, plan = release_pr.split("      - name: Find the release commit on top of this push\n")
+        self.assertIn("release-plz release-pr", refresh)
+        self.assertEqual(
+            [line.strip() for line in plan.splitlines() if line.strip().startswith("if:")],
+            ['if: "!cancelled()"', *['if: "!cancelled() && steps.plan.outputs.tree != \'\'"'] * 2],
+        )
+        for job in ("release-build", "dist-cache"):
+            with self.subTest(job):
+                condition = text.split(f"\n  {job}:\n")[1].split("    if: ")[1].splitlines()[0]
+                self.assertTrue(condition.startswith('"!cancelled() && needs.release-pr.outputs.'), condition)
 
     def test_release_build_caches_after_windows_linker_and_skips_heavy_apt_on_hit(self) -> None:
         text = (WORKFLOWS / "release-build.yml").read_text(encoding="utf-8")
