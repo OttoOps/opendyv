@@ -144,11 +144,18 @@ jobs:
       - uses: ./.github/actions/setup-windows-linker
         if: runner.os == 'Windows'
 
+      - name: Hash the dist profile for cache isolation
+        run: |
+          py=python3
+          [ "${RUNNER_OS:-}" = Windows ] && py=python
+          "$py" -c 'import hashlib, json, tomllib; p = tomllib.load(open("Cargo.toml", "rb")).get("profile", {}); d = {"release": p.get("release", {}), "dist": p.get("dist", {})}; print("DIST_PROFILE_HASH=" + hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()[:12])' >> "$GITHUB_ENV"
+
       - name: Look for this dependency set in the cache
         id: cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: dist-${{ matrix.target }}
+          env-vars: DIST_PROFILE_HASH
           lookup-only: true
 
       - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)

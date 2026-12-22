@@ -102,10 +102,14 @@ ThinLTO bottleneck with zero runtime regression:
 - Warm-cache 4-core local `dist` rebuilds drop from **256s to 40.5s (-84%)**
   with a smaller gzipped binary (15.95 MiB vs 16.08 MiB) and no runtime
   regression on video encode, privacy masking, audio/Opus, or CLI latency.
-- `Swatinem/rust-cache@v2` hashes `Cargo.toml` profiles and `CARGO_*` env vars,
-  so the first build on this change runs cold-cache and populates smaller
-  bitcode-free `dist` caches; subsequent pushes on `main` realize the full
-  warm-cache speedup across Windows, Linux, and macOS.
+- `Swatinem/rust-cache@v2` does not hash `Cargo.toml` profile tables on its
+  own (verified during PR testing, where Linux and macOS matched the old
+  `lto = "thin"` cache and recompiled dependencies). Both `release-build.yml`
+  and `release-plz.yml` (`dist-cache`) therefore hash `[profile.release]` and
+  `[profile.dist]` into `DIST_PROFILE_HASH` and pass
+  `env-vars: DIST_PROFILE_HASH` to `Swatinem/rust-cache@v2`, so release version
+  bumps keep hitting the cache while profile changes cleanly rotate to new
+  bitcode-free caches.
 - Removing `plan-release-build` and `release-build-ready` cuts two serial
   runner hops from every `release-plz.yml` run while keeping `dist-cache`
   working on pushes without a release bump.
