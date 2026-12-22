@@ -346,21 +346,15 @@ jobs:
           if-no-files-found: error
 
   sign-macos:
-    name: sign (${{ matrix.target }})
+    name: sign macOS archives
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version, build]
     environment: macos-signing
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15
     env:
-      TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
-      ARCHIVE: opendyv-${{ needs.version.outputs.version }}-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -368,15 +362,23 @@ jobs:
           sparse-checkout: packaging/macos
       - uses: actions/download-artifact@v8
         with:
-          name: unsigned-${{ env.ARCHIVE }}
+          pattern: unsigned-opendyv-*
           path: dist
-      - name: Unpack the archive
+          merge-multiple: true
+      - name: Unpack the archives
         working-directory: dist
+        env:
+          TARGETS: ${{ needs.version.outputs.targets }}
         run: |
-          tar -xzf "$ARCHIVE.tar.gz"
-          rm "$ARCHIVE.tar.gz"
+          archives=$(jq -r --arg version "$VERSION" \
+            '[.[].target | select(endswith("-apple-darwin")) | "opendyv-\($version)-\(.)"] | join(" ")' <<< "$TARGETS")
+          test -n "$archives"
+          for archive in $archives; do
+            tar -xzf "$archive.tar.gz"
+            rm "$archive.tar.gz"
+          done
           {
-            echo "BIN=$PWD/$ARCHIVE/opendyv"
+            echo "ARCHIVES=$archives"
             echo "KEYCHAIN=$RUNNER_TEMP/signing.keychain-db"
             echo "ENTITLEMENTS=$GITHUB_WORKSPACE/packaging/macos/opendyv.entitlements"
           } >> "$GITHUB_ENV"
@@ -434,24 +436,27 @@ jobs:
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          codesign --force --timestamp --options runtime \
-            --identifier com.ottoops.opendyv --entitlements "$ENTITLEMENTS" \
-            --keychain "$KEYCHAIN" --sign "$IDENTITY" "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
-          details=$(codesign --display --verbose=2 "$BIN" 2>&1)
-          echo "$details"
-          grep -q '^Authority=Developer ID Application: ' <<< "$details"
-          grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details"
-          grep -qx 'Identifier=com.ottoops.opendyv' <<< "$details"
-          grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(runtime\)' <<< "$details"
-          codesign --display --entitlements - --xml "$BIN" > "$RUNNER_TEMP/entitlements.plist"
-          plutil -p "$RUNNER_TEMP/entitlements.plist"
-          python3 - "$ENTITLEMENTS" "$RUNNER_TEMP/entitlements.plist" <<'EOF'
+          for archive in $ARCHIVES; do
+            bin="dist/$archive/opendyv"
+            codesign --force --timestamp --options runtime \
+              --identifier com.ottoops.opendyv --entitlements "$ENTITLEMENTS" \
+              --keychain "$KEYCHAIN" --sign "$IDENTITY" "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+            details=$(codesign --display --verbose=2 "$bin" 2>&1)
+            echo "$details"
+            grep -q '^Authority=Developer ID Application: ' <<< "$details"
+            grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$details"
+            grep -qx 'Identifier=com.ottoops.opendyv' <<< "$details"
+            grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(runtime\)' <<< "$details"
+            codesign --display --entitlements - --xml "$bin" > "$RUNNER_TEMP/entitlements.plist"
+            plutil -p "$RUNNER_TEMP/entitlements.plist"
+            python3 -c '
           import plistlib, sys
           want, got = (plistlib.load(open(path, "rb")) for path in sys.argv[1:])
           if want != got:
               sys.exit(f"::error::the signed binary holds entitlements {got}, expected {want}")
-          EOF
+          ' "$ENTITLEMENTS" "$RUNNER_TEMP/entitlements.plist"
+          done
       - name: Notarize
         env:
           APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
@@ -459,48 +464,64 @@ jobs:
           APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
         run: |
           key="$RUNNER_TEMP/AuthKey_$APPSTORE_KEY_ID.p8"
-          zip="$RUNNER_TEMP/$ARCHIVE-notarize.zip"
           (umask 077 && printf '%s\n' "$APPSTORE_PRIVATE_KEY" > "$key")
-          ditto -c -k --keepParent "$BIN" "$zip"
-          set +e
-          xcrun notarytool submit "$zip" --key "$key" --key-id "$APPSTORE_KEY_ID" \
-            --issuer "$APPSTORE_ISSUER_ID" --wait --timeout 30m --output-format json \
-            > "$RUNNER_TEMP/notarize.json"
-          rc=$?
-          set -e
-          cat "$RUNNER_TEMP/notarize.json"
-          id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$RUNNER_TEMP/notarize.json" || true)
-          status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$RUNNER_TEMP/notarize.json" || true)
-          if [ -n "$id" ]; then
-            xcrun notarytool log "$id" --key "$key" --key-id "$APPSTORE_KEY_ID" \
-              --issuer "$APPSTORE_ISSUER_ID" || true
-          fi
-          rm -f "$key" "$zip"
-          if [ "$rc" -ne 0 ] || [ "$status" != Accepted ]; then
-            echo "::error::notarization of $BIN ended with status '${status:-unknown}' (notarytool exit $rc)"
-            exit 1
-          fi
-          echo "Notarization $id: Accepted"
-      - name: Gatekeeper accepts the notarized binary
-        run: |
-          for attempt in $(seq 10); do
-            if spctl --assess --type open --context context:primary-signature --ignore-cache --no-cache \
-                --verbose=2 "$BIN" 2> "$RUNNER_TEMP/spctl.txt" \
-              && grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"; then
-              cat "$RUNNER_TEMP/spctl.txt"
-              exit 0
+          notarize() {
+            local bin="dist/$1/opendyv" zip="$RUNNER_TEMP/$1-notarize.zip" result="$RUNNER_TEMP/$1-notarize.json" rc=0 id status
+            ditto -c -k --keepParent "$bin" "$zip"
+            xcrun notarytool submit "$zip" --key "$key" --key-id "$APPSTORE_KEY_ID" \
+              --issuer "$APPSTORE_ISSUER_ID" --wait --timeout 30m --output-format json \
+              > "$result" || rc=$?
+            cat "$result"
+            id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$result" || true)
+            status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$result" || true)
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" --key "$key" --key-id "$APPSTORE_KEY_ID" \
+                --issuer "$APPSTORE_ISSUER_ID" || true
             fi
-            cat "$RUNNER_TEMP/spctl.txt"
-            echo "attempt $attempt: the notarization ticket is not visible to Gatekeeper yet"
-            sleep 15
+            if [ "$rc" -ne 0 ] || [ "$status" != Accepted ]; then
+              echo "::error::notarization of $bin ended with status '${status:-unknown}' (notarytool exit $rc)"
+              return 1
+            fi
+            echo "Notarization $id of $bin: Accepted"
+          }
+          pids=()
+          for archive in $ARCHIVES; do
+            notarize "$archive" > "$RUNNER_TEMP/$archive-notarize.log" 2>&1 &
+            pids+=("$!")
           done
-          exit 1
-      - name: A quarantined copy runs
-        if: matrix.target == 'aarch64-apple-darwin'
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          for archive in $ARCHIVES; do
+            cat "$RUNNER_TEMP/$archive-notarize.log"
+          done
+          rm -f "$key"
+          exit "$failed"
+      - name: Gatekeeper accepts the notarized binaries
+        run: |
+          accepted() {
+            for attempt in $(seq 10); do
+              if spctl --assess --type open --context context:primary-signature --ignore-cache --no-cache \
+                  --verbose=2 "$1" 2> "$RUNNER_TEMP/spctl.txt" \
+                && grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt"; then
+                cat "$RUNNER_TEMP/spctl.txt"
+                return 0
+              fi
+              cat "$RUNNER_TEMP/spctl.txt"
+              echo "attempt $attempt: the notarization ticket of $1 is not visible to Gatekeeper yet"
+              sleep 15
+            done
+            return 1
+          }
+          for archive in $ARCHIVES; do
+            accepted "dist/$archive/opendyv"
+          done
+      - name: A quarantined copy of the arm64 binary runs
         run: |
           copy="$RUNNER_TEMP/quarantined/opendyv"
           mkdir -p "$(dirname "$copy")"
-          cp "$BIN" "$copy"
+          cp "dist/opendyv-$VERSION-aarch64-apple-darwin/opendyv" "$copy"
           xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$copy"
           got=$(perl -e 'alarm 60; exec @ARGV' "$copy" --version)
           test "$got" = "opendyv $VERSION"
@@ -511,17 +532,19 @@ jobs:
           if [ -e "$KEYCHAIN" ]; then
             security delete-keychain "$KEYCHAIN"
           fi
-      - name: Repackage the signed binary
+      - name: Repackage the signed binaries
         working-directory: dist
         env:
           COPYFILE_DISABLE: "1"
         run: |
-          codesign --verify --strict "$ARCHIVE/opendyv"
-          tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+          for archive in $ARCHIVES; do
+            codesign --verify --strict "$archive/opendyv"
+            tar -czf "$archive.tar.gz" "$archive"
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ARCHIVE }}
-          path: dist/${{ env.ARCHIVE }}.tar.gz
+          name: opendyv-${{ env.VERSION }}-apple-darwin
+          path: dist/opendyv-*.tar.gz
           if-no-files-found: error
 
   checksums:
