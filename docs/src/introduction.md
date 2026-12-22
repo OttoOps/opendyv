@@ -15,7 +15,7 @@ can still be active in a dry run.
   [Windows checks](platforms.md#windows) cover capture with a mock peer.
   Mixed-DPI input and physical audio devices still need separate checks.
 - **macOS** · [Signed and notarized builds](code-signing.md#macos-releases)
-  are available for Apple silicon and Intel. A live desktop session with
+  are available for Apple silicon. A live desktop session with
   [macOS permissions](platforms.md#macos) granted still needs verification.
 
 [Getting started](getting-started.md#install-a-release) explains how to

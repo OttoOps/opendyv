@@ -74,12 +74,15 @@ and remove any PATH entry you added for it. Shared Codex credentials remain.
 
 ### macOS archive
 
-Download `SHA256SUMS` and one archive from the
-[same release](https://github.com/OttoOps/opendyv/releases/latest) into an
-empty directory: `opendyv-<version>-aarch64-apple-darwin.tar.gz` for Apple
-silicon, or `opendyv-<version>-x86_64-apple-darwin.tar.gz` for an Intel Mac.
-`uname -m` prints `arm64` on Apple silicon. If the release has no macOS
-archive, [build from source](#build-from-source).
+The archive is for Apple silicon, where `uname -m` prints `arm64`. On an
+Intel Mac, [build from source](#build-from-source). The last release with an
+Intel archive is
+[v0.43.2](https://github.com/OttoOps/opendyv/releases/tag/v0.43.2).
+
+Download `SHA256SUMS` and `opendyv-<version>-aarch64-apple-darwin.tar.gz`
+from the [same release](https://github.com/OttoOps/opendyv/releases/latest)
+into an empty directory. If the release has no macOS archive,
+[build from source](#build-from-source).
 
 In that directory, check the checksum and verify the build attestation with
 the GitHub CLI (`gh`). Continue only if both checks pass.
@@ -136,7 +139,9 @@ that takes precedence over `/usr/bin/opendyv`.
 ## Upgrade an existing installation
 
 Standalone updates support Linux x86_64 GNU, Windows x64 MSVC, and macOS
-arm64 and x86_64 from the first release with macOS archives.
+arm64 from the first release with macOS archives. An Intel Mac can update only
+as far as v0.43.2, with `opendyv update --version 0.43.2`. For later versions,
+[build from source](#build-from-source).
 On Windows, open PowerShell in the private directory where you extracted
 the [Windows ZIP](#windows-zip). Run `.\opendyv.exe update --check` to check
 for a newer version and `.\opendyv.exe update` to install it. If the release

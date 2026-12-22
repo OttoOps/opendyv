@@ -43,8 +43,13 @@ moves to `release-plz.yml` and runs only when a push has no release to
 build, so no push compiles the dependencies twice. A push that `main` has
 moved past leaves the cache to the newer one.
 
-`release_targets.py` lists the targets once for the jobs that build, promote
-and checksum them.
+**Targets.** `release_targets.py` lists the targets once for the jobs that
+build, promote, sign and checksum them. Releases stop including an Intel macOS
+archive after v0.43.2, because building it on `main` would double the macOS
+runner time below and the organization shares about five macOS runners. Intel
+Macs need a build from source. `opendyv update` keeps its Intel target name, so
+an installed Intel copy reports that the release has no archive for it and
+changes nothing.
 
 ## Consequences
 
@@ -52,10 +57,11 @@ Replaying the 49 releases before this change, 18 came late enough after the
 previous push to skip compiling, and 30 would have found the build part
 done. The mean saving is about 155 seconds.
 
-A push to `main` that refreshes the release pull request now holds two macOS
-runners for about 200 seconds each. In that replay, macOS release builds rise
-from 7 to 29 minutes per release, because a release follows four or five
-pushes on average. Dropping the Intel target would halve that.
+A push to `main` that refreshes the release pull request now holds one macOS
+runner for about 200 seconds. In that replay, macOS release builds rise from
+7 minutes per release with both targets to 13 with Apple silicon alone,
+because a release follows four or five pushes on average. With the Intel
+target they would take 29.
 
 The attestation names the tag run, which vouches for archives that it
 matched to the tagged tree. Archives from `main` are kept for seven days. A

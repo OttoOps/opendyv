@@ -502,12 +502,11 @@ conversion/matching fixtures and verifies the non-prompting Screen Recording
 fail-closed path; live visual masking with Screen Recording granted requires an
 interactive macOS desktop test in an isolated account.
 
-Each release tag also builds `.tar.gz` archives for `aarch64-apple-darwin`
-and `x86_64-apple-darwin` on `macos-15`, listed in `SHA256SUMS` with build
-provenance. The release workflow runs the arm64 binary's `--version`. It
-cross-compiles the x86_64 binary on the arm64 runner and checks only its
-architecture. Both downloads have carried a Developer ID signature and
-Apple notarization since v0.28.0. The
+Each release also has a `.tar.gz` archive for `aarch64-apple-darwin`, built
+on `macos-15` and listed in `SHA256SUMS` with build provenance. The release
+workflow runs the binary's `--version`. The download has carried a Developer
+ID signature and Apple notarization since v0.28.0. The last release with an
+Intel archive is v0.43.2; CI no longer builds for Intel Macs. The
 [Code signing policy](code-signing.md#macos-releases) covers
 the entitlement, how to check a download, and how permission grants carry
 across updates.

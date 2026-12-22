@@ -48,12 +48,13 @@ If any are missing from such a release, stop and check the release notes.
 The v0.24.0 archives contain unsigned binaries.
 [v0.28.0](https://github.com/OttoOps/opendyv/releases/tag/v0.28.0) was the
 first published release with signed, notarized binaries for both Apple
-silicon and Intel. On each `v*` tag, the workflow signs each binary with a Developer ID
+silicon and Intel. v0.43.2 was the last release with an Intel binary. On each
+`v*` tag, the workflow signs the Apple silicon binary with a Developer ID
 certificate from the OttoOps Apple team, under the hardened runtime and the
 identifier `com.ottoops.opendyv`, then has Apple notarize it. The workflow
-publishes the release only after Gatekeeper accepts both binaries as
+publishes the release only after Gatekeeper accepts the binary as
 notarized. Unlike Windows signing, macOS signing has no switch, so a tag
-that cannot sign its macOS binaries publishes no release.
+that cannot sign its macOS binary publishes no release.
 
 The binary holds one entitlement, `com.apple.security.device.audio-input`.
 Without it, the hardened runtime blocks microphone input and voice sessions

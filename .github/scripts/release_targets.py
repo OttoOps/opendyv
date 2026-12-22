@@ -16,7 +16,6 @@ TARGETS = [
     {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04"},
     {"target": "x86_64-pc-windows-msvc", "os": "windows-latest"},
     {"target": "aarch64-apple-darwin", "os": "macos-15"},
-    {"target": "x86_64-apple-darwin", "os": "macos-15"},
 ]
 
 
