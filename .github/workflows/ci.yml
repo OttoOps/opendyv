@@ -24,6 +24,7 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       kani: ${{ steps.diff.outputs.kani }}
       platforms: ${{ steps.platforms.outputs.platforms }}
+      release_builds: ${{ steps.platforms.outputs.release_builds }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,6 +93,8 @@ jobs:
           echo "macos=$macos"
           platforms=$(jq -c --argjson macos "$macos" 'map(select($macos or .os != "macos-15"))' <<< "$PLATFORMS")
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          release_builds=$(jq -c 'map(select(.os != "macos-15"))' <<< "$PLATFORMS")
+          echo "release_builds=$release_builds" >> "$GITHUB_OUTPUT"
 
   candidate-image:
     if: >-
@@ -162,7 +165,8 @@ jobs:
           CANDIDATE_DIGEST: ${{ needs.candidate-image.outputs.digest }}
         run: lab/ci-image prepare
 
-      - uses: ./.github/actions/install-rust
+      - &install-rust
+        uses: ./.github/actions/install-rust
         if: runner.os != 'Linux'
         with:
           components: rustfmt, clippy
@@ -188,16 +192,45 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked -p opendyv-app --test windows_desktop -- --ignored
 
-      - name: Build release binary
+      - &release-binary
+        name: Build release binary
+        if: github.job == 'release-build' || runner.os == 'macOS'
         run: ${{ matrix.cargo || 'cargo' }} build --release --locked --bin opendyv
 
-      - name: Upload artifact
+      - &release-artifact
+        name: Upload artifact
+        if: github.job == 'release-build' || runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.bin }}
           if-no-files-found: error
           retention-days: 7
+
+  release-build:
+    name: release build (${{ matrix.os }})
+    needs: [changes, candidate-image]
+    permissions:
+      contents: read
+      packages: read
+    if: "!cancelled() && !failure() && needs.changes.outputs.code == 'true'"
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.release_builds) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - *linux-image
+      - *install-rust
+      - *rust-cache
+      - *release-binary
+      - *release-artifact
 
   kani:
     name: window geometry proofs
@@ -314,7 +347,7 @@ jobs:
 
   check:
     name: check
-    needs: [changes, platform, kani, lab-smoke]
+    needs: [changes, platform, release-build, kani, lab-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -323,13 +356,14 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           PLATFORM: ${{ needs.platform.result }}
+          RELEASE_BUILD: ${{ needs.release-build.result }}
           PROOFS: ${{ needs.changes.outputs.kani }}
           KANI: ${{ needs.kani.result }}
           LAB_SMOKE: ${{ needs.lab-smoke.result }}
         run: |
           test "$CHANGES" = success
-          case "$CODE/$PLATFORM/$LAB_SMOKE" in
-            true/success/success|false/skipped/skipped) ;;
+          case "$CODE/$PLATFORM/$RELEASE_BUILD/$LAB_SMOKE" in
+            true/success/success/success|false/skipped/skipped/skipped) ;;
             *) exit 1 ;;
           esac
           case "$PROOFS/$KANI" in
