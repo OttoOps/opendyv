@@ -91,6 +91,16 @@ lto = false
 
 [profile.dist]
 inherits = "release"
+opt-level = "s"
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = false
+codegen-units = 16
+
+[profile.dist.package."*"]
+opt-level = 3
+
+[profile.dist.package.opendyv-platform]
+opt-level = 3
+
+[profile.dist.package.opendyv-transceiver]
+opt-level = 3

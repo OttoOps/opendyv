@@ -48,19 +48,35 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)
-        if: runner.os == 'Linux'
-        run: .github/scripts/retry.sh bash .cargo-lane/golden-setup.sh
-
       - uses: ./.github/actions/install-rust
         with:
           targets: ${{ matrix.target }}
 
+      - uses: ./.github/actions/setup-windows-linker
+        if: runner.os == 'Windows'
+
       - name: Restore the dependencies built on main
+        id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: dist-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux link libraries and packaging tools (cache hit)
+        if: runner.os == 'Linux' && steps.rust-cache.outputs.cache-hit == 'true'
+        run: |
+          .github/scripts/retry.sh bash -euo pipefail -c '
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -q
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y -q --no-install-recommends \
+              libasound2-dev libdbus-1-dev libpipewire-0.3-dev libxdo-dev libxkbcommon-dev \
+              dpkg-dev rpm cpio
+          '
+
+      - name: Install Linux system libraries and packaging tools (cache miss)
+        if: runner.os == 'Linux' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          .github/scripts/retry.sh bash .cargo-lane/golden-setup.sh
+          .github/scripts/retry.sh sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y -q --no-install-recommends dpkg-dev rpm cpio
 
       - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
 
@@ -91,9 +107,7 @@ jobs:
 
       - name: Build and verify Debian and RPM packages
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          .github/scripts/retry.sh sudo apt-get install -y dpkg-dev rpm cpio
-          bash .github/scripts/package-linux.sh
+        run: bash .github/scripts/package-linux.sh
 
       - name: Test the portable signing policy
         if: runner.os == 'Windows'
