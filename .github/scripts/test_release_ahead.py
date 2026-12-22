@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_ahead
 import release_targets
 
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+
 
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
@@ -65,6 +67,38 @@ class TestPlan(ReleaseRepo):
             [row["artifact"] for row in json.loads(out["targets"])],
             [f"opendyv-0.1.1-{row['target']}" for row in release_targets.TARGETS],
         )
+
+    def test_explicit_push_sha_ignores_local_head_movement(self) -> None:
+        self.clone(self.bump)
+        with mock.patch.dict(os.environ, {"RELEASE_AHEAD_PUSH": self.push}):
+            out = release_ahead.plan()
+        self.assertEqual(out["ref"], self.bump)
+        self.assertEqual(out["version"], "0.1.1")
+
+    def test_newest_release_branch_is_checked_first(self) -> None:
+        git(self.origin, "branch", "-q", "-D", "release-plz-1")
+        git(self.origin, "checkout", "-q", "-b", "release-plz-2026-01-01", self.push)
+        old_bump = self.commit("0.1.1", "second")
+        git(self.origin, "checkout", "-q", "main")
+        newest = self.commit("0.1.0", "third")
+        git(self.origin, "checkout", "-q", "-b", "release-plz-2026-02-01", newest)
+        new_bump = self.commit("0.1.2", "third")
+        git(self.origin, "checkout", "-q", "main")
+        self.clone(newest)
+
+        fetches: list[str] = []
+        real_git = release_ahead.git
+
+        def spy(*args: str) -> str:
+            if args[0] == "fetch":
+                fetches.append(args[-1])
+            return real_git(*args)
+
+        with mock.patch.object(release_ahead, "git", spy):
+            out = release_ahead.plan()
+        self.assertEqual(out["ref"], new_bump)
+        self.assertEqual(fetches, [new_bump])
+        self.assertNotIn(old_bump, fetches)
 
     def assert_nothing_to_build(self) -> None:
         out = release_ahead.plan()
@@ -131,8 +165,10 @@ class TestFind(ReleaseRepo):
         expires = (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
         return [{"name": name, "expired": days < 0, "expires_at": expires} for name in names]
 
-    def job(self, name: str, conclusion: str | None) -> dict[str, object]:
-        return {"name": name, "conclusion": conclusion}
+    def job(self, name: str, conclusion: str | None, *, status: str | None = None) -> dict[str, object]:
+        if status is None:
+            status = "completed" if conclusion is not None else "in_progress"
+        return {"name": name, "status": status, "conclusion": conclusion}
 
     def test_a_finished_build_of_this_tree(self) -> None:
         state = {"run": self.run_state("completed"), "artifacts": self.held(self.marker, *self.archives)}
@@ -141,8 +177,10 @@ class TestFind(ReleaseRepo):
     def test_waits_for_queued_or_running_build_jobs(self) -> None:
         building = {
             "run": self.run_state("in_progress"),
+            "artifacts": self.held(self.marker),
             "jobs": [
-                self.job("dist cache (${{ matrix.target }})", "skipped"),
+                self.job("release PR", "success"),
+                self.job("dist cache (x86_64-unknown-linux-gnu)", "skipped"),
                 self.job("release build / build (x86_64-unknown-linux-gnu)", None),
             ],
         }
@@ -150,8 +188,31 @@ class TestFind(ReleaseRepo):
         self.assertEqual(self.find(building, building, done), {"run": "7"})
         self.assertEqual(self.sleeps, 2)
 
-    def test_does_not_wait_for_a_run_without_build_jobs(self) -> None:
-        state = {"run": self.run_state("in_progress"), "jobs": [self.job("release PR", None)]}
+    def test_waits_while_release_pr_is_still_running(self) -> None:
+        planning = {
+            "run": self.run_state("in_progress"),
+            "jobs": [self.job("release PR", None)],
+        }
+        done = {"run": self.run_state("in_progress"), "artifacts": self.held(self.marker, *self.archives)}
+        self.assertEqual(self.find(planning, done), {"run": "7"})
+        self.assertEqual(self.sleeps, 1)
+
+    def test_does_not_wait_when_release_pr_finished_without_marker(self) -> None:
+        state = {
+            "run": self.run_state("in_progress"),
+            "jobs": [
+                self.job("release PR", "success"),
+                self.job("dist cache (x86_64-unknown-linux-gnu)", None),
+            ],
+        }
+        self.assertEqual(self.find(state), {})
+        self.assertEqual(self.sleeps, 0)
+
+    def test_fails_fast_when_release_pr_failed(self) -> None:
+        state = {
+            "run": self.run_state("in_progress"),
+            "jobs": [self.job("release PR", "failure")],
+        }
         self.assertEqual(self.find(state), {})
         self.assertEqual(self.sleeps, 0)
 
@@ -161,21 +222,133 @@ class TestFind(ReleaseRepo):
             with self.subTest(conclusion):
                 self.assertEqual(self.find({"run": self.run_state("in_progress"), "jobs": jobs}), {})
 
-    def test_a_build_of_another_tree(self) -> None:
-        artifacts = self.held("release-tree-other", *self.archives)
-        self.assertEqual(self.find({"run": self.run_state("completed"), "artifacts": artifacts}), {})
+    def test_a_build_of_another_tree_fails_fast_even_while_running(self) -> None:
+        artifacts = self.held("release-tree-other")
+        self.assertEqual(
+            self.find(
+                {
+                    "run": self.run_state("in_progress"),
+                    "artifacts": artifacts,
+                    "jobs": [self.job("release build / build (x86_64-unknown-linux-gnu)", None)],
+                }
+            ),
+            {},
+        )
+        self.assertEqual(self.sleeps, 0)
 
     def test_a_missing_or_expired_archive(self) -> None:
         run = self.run_state("completed")
         self.assertEqual(self.find({"run": run, "artifacts": self.held(self.marker, *self.archives[1:])}), {})
         old = self.held(self.marker) + self.held(*self.archives, days=0.01)
-        self.assertEqual(self.find({"run": run, "artifacts": old}), {})
+        self.assertEqual(self.find({"run": self.run_state("in_progress"), "artifacts": old}), {})
+
+    def test_target_completed_without_archive_fails_fast(self) -> None:
+        target = release_targets.TARGETS[0]["target"]
+        state = {
+            "run": self.run_state("in_progress"),
+            "artifacts": self.held(self.marker, *self.archives[1:]),
+            "jobs": [
+                self.job(f"release build / build ({target})", "success"),
+                self.job(f"release build / build ({release_targets.TARGETS[1]['target']})", None),
+            ],
+        }
+        self.assertEqual(self.find(state), {})
+        self.assertEqual(self.sleeps, 0)
+
+    def test_rereads_artifacts_once_on_completed_run_race(self) -> None:
+        calls = 0
+
+        def racing_api(path: str) -> object:
+            nonlocal calls
+            if "/workflows/" in path:
+                return {"workflow_runs": [self.run_state("completed")]}
+            if "/jobs" in path:
+                return {"jobs": [self.job("release PR", "success")]}
+            calls += 1
+            return {"artifacts": self.held(self.marker) if calls == 1 else self.held(self.marker, *self.archives)}
+
+        with (
+            mock.patch.object(release_ahead, "api", racing_api),
+            mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}),
+        ):
+            self.assertEqual(release_ahead.find(), {"run": "7"})
+        self.assertEqual(calls, 2)
+
+    def test_one_target_upload_racing_while_other_targets_still_run_keeps_waiting(self) -> None:
+        t0 = release_targets.TARGETS[0]["target"]
+        t1 = release_targets.TARGETS[1]["target"]
+        a0 = self.archives[0]
+        artifact_calls = 0
+        sleeps = 0
+
+        def racing_api(path: str) -> object:
+            nonlocal artifact_calls
+            if "/workflows/" in path:
+                return {"workflow_runs": [self.run_state("in_progress")]}
+            if "/jobs" in path:
+                return {
+                    "jobs": [
+                        self.job(f"release build / build ({t0})", "success"),
+                        self.job(f"release build / build ({t1})", None),
+                    ]
+                }
+            artifact_calls += 1
+            if artifact_calls == 1:
+                return {"artifacts": self.held(self.marker)}
+            if artifact_calls == 2:
+                return {"artifacts": self.held(self.marker, a0)}
+            return {"artifacts": self.held(self.marker, *self.archives)}
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+
+        with (
+            mock.patch.object(release_ahead, "api", racing_api),
+            mock.patch.object(release_ahead.time, "sleep", fake_sleep),
+            mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}),
+        ):
+            self.assertEqual(release_ahead.find(), {"run": "7"})
+        self.assertEqual(sleeps, 1)
+
+    def test_marker_upload_racing_with_release_pr_completion_keeps_waiting(self) -> None:
+        artifact_calls = 0
+        sleeps = 0
+
+        def racing_api(path: str) -> object:
+            nonlocal artifact_calls
+            if "/workflows/" in path:
+                return {"workflow_runs": [self.run_state("in_progress")]}
+            if "/jobs" in path:
+                return {"jobs": [self.job("release PR", "success")]}
+            artifact_calls += 1
+            if artifact_calls == 1:
+                return {"artifacts": []}
+            if artifact_calls == 2:
+                return {"artifacts": self.held(self.marker)}
+            return {"artifacts": self.held(self.marker, *self.archives)}
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+
+        with (
+            mock.patch.object(release_ahead, "api", racing_api),
+            mock.patch.object(release_ahead.time, "sleep", fake_sleep),
+            mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}),
+        ):
+            self.assertEqual(release_ahead.find(), {"run": "7"})
+        self.assertEqual(sleeps, 1)
 
     def test_no_run_for_the_parent(self) -> None:
         self.assertEqual(self.find({}), {})
 
     def test_gives_up_after_the_deadline(self) -> None:
-        state = {"run": self.run_state("in_progress"), "jobs": [self.job("release build / build (a)", None)]}
+        state = {
+            "run": self.run_state("in_progress"),
+            "artifacts": self.held(self.marker),
+            "jobs": [self.job("release build / build (a)", None)],
+        }
         with mock.patch.object(release_ahead, "WAIT_SECONDS", 0):
             self.assertEqual(self.find(state), {})
 
@@ -192,6 +365,30 @@ class TestTargets(unittest.TestCase):
 
     def test_macos_is_left_out_when_it_cannot_differ(self) -> None:
         self.assertFalse([name for name in self.names(macos=False) if "apple" in name])
+
+
+class TestWorkflowGraph(unittest.TestCase):
+    def test_release_plz_folds_plan_and_marker_into_release_pr(self) -> None:
+        text = (WORKFLOWS / "release-plz.yml").read_text(encoding="utf-8")
+        self.assertIn("RELEASE_AHEAD_PUSH: ${{ github.sha }}", text)
+        self.assertIn("name: release-tree-${{ steps.plan.outputs.tree }}", text)
+        self.assertNotIn("plan-release-build:", text)
+        self.assertNotIn("release-build-ready:", text)
+        self.assertLess(
+            text.index("./.github/actions/setup-windows-linker"),
+            text.index("Swatinem/rust-cache@v2"),
+        )
+
+    def test_release_build_caches_after_windows_linker_and_skips_heavy_apt_on_hit(self) -> None:
+        text = (WORKFLOWS / "release-build.yml").read_text(encoding="utf-8")
+        self.assertLess(
+            text.index("./.github/actions/setup-windows-linker"),
+            text.index("Swatinem/rust-cache@v2"),
+        )
+        self.assertLess(
+            text.index("Swatinem/rust-cache@v2"),
+            text.index("steps.rust-cache.outputs.cache-hit == 'true'"),
+        )
 
 
 if __name__ == "__main__":

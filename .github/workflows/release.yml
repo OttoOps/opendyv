@@ -24,6 +24,7 @@ on:
       - .github/SECURITY.md
       - .github/CODE_OF_CONDUCT.md
       - .github/actions/install-rust/**
+      - .github/actions/setup-windows-linker/**
       - .github/scripts/retry.sh
       - .github/scripts/is_release_bump.py
       - .github/scripts/macos_scope.py
