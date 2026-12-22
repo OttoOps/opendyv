@@ -72,12 +72,7 @@ jobs:
           esac
 
       - name: The binary runs and reports the version
-        if: matrix.target != 'x86_64-apple-darwin'
         run: test "$("$BIN" --version)" = "opendyv $VERSION"
-
-      - name: The cross-built binary is x86_64
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: test "$(lipo -archs "$BIN")" = x86_64
 
       - name: The entitlements sign and run under the hardened runtime
         if: matrix.target == 'aarch64-apple-darwin'

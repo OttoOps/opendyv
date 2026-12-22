@@ -7,7 +7,9 @@ Status: Proposed
 ## Context
 
 Since [#199](https://github.com/OttoOps/opendyv/issues/199), release tags
-build `aarch64-apple-darwin` and `x86_64-apple-darwin` archives. Gatekeeper
+build macOS archives. They covered `aarch64-apple-darwin` and
+`x86_64-apple-darwin` up to v0.43.2, and only `aarch64-apple-darwin` after it
+([ADR-0024](0024-release-builds-on-main.md)). Gatekeeper
 refuses an unsigned binary from a browser download until the user strips
 its quarantine attribute. macOS records screen recording, accessibility
 and microphone grants against the code signature, and an ad-hoc signature

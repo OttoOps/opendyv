@@ -202,6 +202,8 @@ impl Releases {
     }
 }
 
+const BUILD_FROM_SOURCE: &str = "https://ottoops.com/opendyv/getting-started.html#build-from-source";
+
 pub(super) fn current_target() -> Result<&'static str> {
     target_triple(env::consts::OS, env::consts::ARCH, cfg!(target_env = "gnu"), cfg!(target_env = "msvc"))
 }
@@ -224,7 +226,11 @@ fn listed_sum<'a>(sums: &'a str, archive: &str) -> Result<&'a str> {
     });
     let digest = matches
         .next()
-        .with_context(|| format!("no release asset for this platform: {archive} missing from SHA256SUMS"))?;
+        .with_context(|| {
+            format!(
+                "no release asset for this platform: {archive} missing from SHA256SUMS. To build from source, see {BUILD_FROM_SOURCE}"
+            )
+        })?;
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) && matches.next().is_none(),
         "invalid or duplicate SHA256SUMS entry for {archive}"

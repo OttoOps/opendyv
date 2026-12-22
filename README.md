@@ -31,8 +31,9 @@ the checksum and build provenance before installing.
   or [install the tarball manually](https://ottoops.com/opendyv/getting-started.html#manual-install).
 - **Windows x64** · [Extract the portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip).
   The executable is unsigned.
-- **macOS** · Choose the [Apple silicon or Intel archive](https://ottoops.com/opendyv/getting-started.html#macos-archive)
-  and check the Developer ID signature and notarization.
+- **macOS** · Download the [Apple silicon archive](https://ottoops.com/opendyv/getting-started.html#macos-archive)
+  and check the Developer ID signature and notarization. On an Intel Mac,
+  [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
 
 For a verified Linux package, run the matching command in the download directory.
 
@@ -98,7 +99,7 @@ for work in progress.
 | | Linux x86_64 | Windows x64 | macOS |
 |---|---|---|---|
 | Desktop use | ✅ Regular use by the maintainer | ✅ Working sessions reported by contributors | Awaiting a live desktop test |
-| Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon and Intel tarballs](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
+| Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon tarball](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
 | Binary signing | No binary signature | [Unsigned executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
 | Automated coverage | [X11 and Wayland lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | [Capture with a mock peer](https://ottoops.com/opendyv/platforms.html#windows) | [arm64 builds and tests](https://ottoops.com/opendyv/platforms.html#macos) |
 | Checks still to record | [Full Ubuntu checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) on GNOME Wayland and native X11 | [Mixed-DPI input and audio devices](https://ottoops.com/opendyv/platforms.html#windows) | [Screen Recording, Accessibility and microphone permissions](https://ottoops.com/opendyv/platforms.html#macos) |

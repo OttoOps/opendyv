@@ -447,6 +447,23 @@ esac
     }
 
     #[tokio::test]
+    async fn a_release_without_this_platform_changes_nothing() {
+        let sandbox = Sandbox::new();
+        let without = || {
+            let other = format!("{}  opendyv-{NEWER}-other.tar.gz\n", "ab".repeat(32));
+            vec![redirect("/releases/latest", &format!("tag/v{NEWER}")), ok(&sums(NEWER).0, &other)]
+        };
+        for args in [&[][..], &["--check"]] {
+            let mut cmd = sandbox.update();
+            cmd.args(args);
+            let err = mock(cmd, without(), 1).await;
+            assert!(err.contains(&format!("no release asset for this platform: {}.tar.gz missing", stem())), "{err}");
+            assert!(err.contains("#build-from-source"), "{err}");
+            sandbox.installed(CURRENT).await;
+        }
+    }
+
+    #[tokio::test]
     async fn termination_during_version_check_cleans_both_temporary_paths() {
         let sandbox = Sandbox::new();
         for signal in ["INT", "HUP", "TERM"] {
