@@ -68,8 +68,9 @@ Out of scope here:
 - Deliberately granting input-control permissions to a live Skydive session
   without `--dry-run`.
 
-Ordinary bugs, usage questions, and feature requests belong in
-[GitHub Issues](https://github.com/OttoOps/opendyv/issues).
+Ordinary bugs and feature requests belong in
+[GitHub Issues](https://github.com/OttoOps/opendyv/issues). Ask usage questions
+in [Discussions](https://github.com/OttoOps/opendyv/discussions/categories/q-a).
 Conduct concerns follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Triage and disclosure
