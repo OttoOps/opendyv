@@ -3301,7 +3301,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opendyv-app"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "opendyv-auth"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "base64 0.23.1",
  "directories",
@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "opendyv-lab"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "opendyv-platform"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "opendyv-protocol"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "opendyv-transceiver"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "async-trait",
  "bytes",
