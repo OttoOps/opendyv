@@ -129,6 +129,10 @@ Test fixtures use made-up values and synthetic payloads.
 
 ## Find or propose work
 
+Ask questions and float early ideas in
+[Discussions](https://github.com/OttoOps/opendyv/discussions). Work that
+someone is going to build needs an issue.
+
 Every pull request must reference an existing issue in `OttoOps/opendyv`,
 including small fixes and documentation changes. Only automated release pull
 requests from `ottoops-release-bot` (`release-plz`) and dependency updates from

@@ -84,7 +84,8 @@ walks you through your first session.
 
 [Platform support](https://ottoops.com/opendyv/platforms.html) ·
 [Troubleshooting](https://ottoops.com/opendyv/troubleshooting.html) ·
-[Security model](https://ottoops.com/opendyv/security.html)
+[Security model](https://ottoops.com/opendyv/security.html) ·
+[Discussions](https://github.com/OttoOps/opendyv/discussions)
 
 ## Roadmap
 
