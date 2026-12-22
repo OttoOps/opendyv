@@ -59,7 +59,7 @@ jobs:
                 code=true
                 kani=true
                 ;;
-              .github/scripts/*.py) code=true ;;
+              .github/scripts/*.py|.github/scripts/retry.sh|.github/actions/*) code=true ;;
               docs/*|assets/*|.github/*|LICENSE|NOTICE|.coderabbit.yaml|.gitignore|.gitattributes|release-plz.toml) ;;
               */*) code=true ;;
               *.md) ;;
@@ -162,7 +162,7 @@ jobs:
           CANDIDATE_DIGEST: ${{ needs.candidate-image.outputs.digest }}
         run: lab/ci-image prepare
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-rust
         if: runner.os != 'Linux'
         with:
           components: rustfmt, clippy

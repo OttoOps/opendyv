@@ -17,6 +17,8 @@ MACOS_PATHS = {
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
     ".github/scripts/macos_scope.py",
+    ".github/scripts/retry.sh",
+    ".github/actions/install-rust/action.yml",
 }
 
 MACOS_NAME_RE = re.compile(r"macos|darwin|apple|launchd|\.plist$", re.IGNORECASE)
