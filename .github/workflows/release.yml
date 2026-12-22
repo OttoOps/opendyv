@@ -23,6 +23,8 @@ on:
       - .github/CONTRIBUTORS.md
       - .github/SECURITY.md
       - .github/CODE_OF_CONDUCT.md
+      - .github/actions/install-rust/**
+      - .github/scripts/retry.sh
       - .github/scripts/is_release_bump.py
       - .github/scripts/macos_scope.py
       - .github/scripts/changelog_notes.py
@@ -142,7 +144,7 @@ jobs:
           persist-credentials: false
 
       - &rust-toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
         with:
           targets: ${{ matrix.target }}
 
@@ -155,7 +157,7 @@ jobs:
 
       - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)
         if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
-        run: bash .cargo-lane/golden-setup.sh
+        run: .github/scripts/retry.sh bash .cargo-lane/golden-setup.sh
 
       - name: Build the dependencies to cache
         if: steps.cache.outputs.cache-hit != 'true'
@@ -188,7 +190,7 @@ jobs:
 
       - name: Install Linux system libraries (Wayland, X11, PipeWire, D-Bus, ALSA, EGL)
         if: runner.os == 'Linux'
-        run: bash .cargo-lane/golden-setup.sh
+        run: .github/scripts/retry.sh bash .cargo-lane/golden-setup.sh
 
       - *rust-toolchain
 
@@ -233,7 +235,7 @@ jobs:
       - name: Build and verify Debian and RPM packages
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          sudo apt-get install -y dpkg-dev rpm cpio
+          .github/scripts/retry.sh sudo apt-get install -y dpkg-dev rpm cpio
           bash .github/scripts/package-linux.sh
 
       - name: Test the portable signing policy

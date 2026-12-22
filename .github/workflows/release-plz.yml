@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.token.outputs.token }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-rust
       - uses: taiki-e/install-action@v2
         with:
           tool: release-plz@0.4
@@ -55,7 +55,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.token.outputs.token }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-rust
       - uses: taiki-e/install-action@v2
         with:
           tool: release-plz@0.4

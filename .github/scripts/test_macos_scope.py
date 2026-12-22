@@ -156,6 +156,14 @@ class TestMacosScope(unittest.TestCase):
         self.commit()
         self.assertTrue(self.scope())
 
+    def test_toolchain_install_needs_macos(self) -> None:
+        for path in (".github/actions/install-rust/action.yml", ".github/scripts/retry.sh"):
+            with self.subTest(path):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                self.write(path, "changed\n")
+                self.commit()
+                self.assertTrue(self.scope())
+
     def test_macos_named_file_needs_macos(self) -> None:
         self.write("packaging/macos/Info.plist", "<plist/>\n")
         self.commit()
