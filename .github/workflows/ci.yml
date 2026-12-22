@@ -25,6 +25,7 @@ jobs:
       kani: ${{ steps.diff.outputs.kani }}
       platforms: ${{ steps.platforms.outputs.platforms }}
       release_builds: ${{ steps.platforms.outputs.release_builds }}
+      lab_sessions: '["X11", "Wayland"]'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -263,7 +264,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        session: [X11, Wayland]
+        session: ${{ fromJSON(needs.changes.outputs.lab_sessions) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -350,6 +351,9 @@ jobs:
     needs: [changes, platform, release-build, kani, lab-smoke]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Every platform, proof and lab smoke check passed, or the change needs none
         env:
@@ -370,6 +374,19 @@ jobs:
             true/success|false/skipped) ;;
             *) exit 1 ;;
           esac
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Every leg the change needs succeeded
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ needs.changes.outputs.code }}
+          PROOFS: ${{ needs.changes.outputs.kani }}
+          PLATFORMS: ${{ needs.changes.outputs.platforms }}
+          RELEASE_BUILDS: ${{ needs.changes.outputs.release_builds }}
+          LAB_SESSIONS: ${{ needs.changes.outputs.lab_sessions }}
+        run: python3 -B .github/scripts/required_legs.py
 
   publish-image:
     needs: [candidate-image, check]

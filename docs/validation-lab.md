@@ -163,6 +163,10 @@ The `lab-smoke` job runs as the ordinary runner user in two parallel rows,
   `release-build`, `kani` and `lab-smoke`, so a failure in any of them fails
   `check`, while non-code pull requests and merge groups pass when all four
   are skipped.
+- `check` also reads the run's jobs from the Actions API and fails unless
+  every planned leg of those four jobs succeeded, because GitHub can report
+  `success` for a matrix job with a leg that never ran
+  ([ADR-0026](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0026-judge-each-ci-leg.md)).
 
 The `lab-smoke-gnome` job appears as `lab smoke GNOME (ubuntu-latest)`.
 It records GNOME coverage apart from the X11 and Sway sessions
