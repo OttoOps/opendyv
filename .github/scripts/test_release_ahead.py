@@ -398,8 +398,13 @@ class TestWorkflowGraph(unittest.TestCase):
         self.assertIn("name: release-tree-${{ steps.plan.outputs.tree }}", text)
         self.assertNotIn("plan-release-build:", text)
         self.assertNotIn("release-build-ready:", text)
+        self.assertIn("env-vars: DIST_PROFILE_HASH", text)
         self.assertLess(
             text.index("./.github/actions/setup-windows-linker"),
+            text.index("Swatinem/rust-cache@v2"),
+        )
+        self.assertLess(
+            text.index("DIST_PROFILE_HASH="),
             text.index("Swatinem/rust-cache@v2"),
         )
 
@@ -420,8 +425,13 @@ class TestWorkflowGraph(unittest.TestCase):
 
     def test_release_build_caches_after_windows_linker_and_skips_heavy_apt_on_hit(self) -> None:
         text = (WORKFLOWS / "release-build.yml").read_text(encoding="utf-8")
+        self.assertIn("env-vars: DIST_PROFILE_HASH", text)
         self.assertLess(
             text.index("./.github/actions/setup-windows-linker"),
+            text.index("Swatinem/rust-cache@v2"),
+        )
+        self.assertLess(
+            text.index("DIST_PROFILE_HASH="),
             text.index("Swatinem/rust-cache@v2"),
         )
         self.assertLess(
