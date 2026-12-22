@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.0](https://github.com/OttoOps/opendyv/compare/v0.43.2...v0.44.0) - 2026-12-22
+
+### Removed
+
+- [**breaking**] stop shipping Intel Mac archives
+
 ## [0.43.2](https://github.com/OttoOps/opendyv/compare/v0.43.1...v0.43.2) - 2026-12-22
 
 ### Other
