@@ -20,11 +20,13 @@ a Developer ID in the OttoOps Apple team.
 Port inspan's `sign-macos` job into `release.yml`. On `v*` tags, `build`
 uploads each darwin archive as `unsigned-<archive>`, which `checksums` and
 `publish` never download. `sign-macos` runs in the `macos-signing`
-environment, one leg per darwin target. It signs with the hardened runtime,
-a timestamp and the identifier `com.ottoops.opendyv`, notarizes with
-`notarytool`, waits for Gatekeeper to report `Notarized Developer ID`, and
-uploads the signed archive under its normal name. `checksums` needs it to
-succeed on tags and accepts `skipped` only off tags.
+environment and handles every darwin archive in one job, because each needs
+only about 40 seconds and macOS runners are scarce. It signs with the
+hardened runtime, a timestamp and the identifier `com.ottoops.opendyv`,
+notarizes each binary with `notarytool`, waits for Gatekeeper to report
+`Notarized Developer ID` for each, and uploads the signed archives under
+their normal names. `checksums` needs it to succeed on tags and accepts
+`skipped` only off tags.
 
 Portable Windows signing waits for `SIGNPATH_ENABLED`, as
 [ADR-0002](0002-windows-distribution.md) records, but macOS signing has no
