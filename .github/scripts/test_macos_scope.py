@@ -152,9 +152,12 @@ class TestMacosScope(unittest.TestCase):
         self.assertTrue(self.scope())
 
     def test_release_workflow_needs_macos(self) -> None:
-        self.write(".github/workflows/release.yml", "name: release\non: push\n")
-        self.commit()
-        self.assertTrue(self.scope())
+        for path in ("workflows/release.yml", "workflows/release-build.yml", "scripts/release_targets.py"):
+            with self.subTest(path):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                self.write(f".github/{path}", "changed\n")
+                self.commit()
+                self.assertTrue(self.scope())
 
     def test_toolchain_install_needs_macos(self) -> None:
         for path in (".github/actions/install-rust/action.yml", ".github/scripts/retry.sh"):
