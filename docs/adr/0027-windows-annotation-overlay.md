@@ -12,8 +12,8 @@ stands, and macOS still has no window.
 
 Issue #403 asks for Skydive's callouts and ink on the shared Windows
 display. ADR-0007 left Windows out, but built the window behind a `Surface`
-trait, with `Sheet` as the picture and `OverlayLink` as the agreement with
-the capturer about who paints.
+trait. `Sheet` renders the picture, and `OverlayLink` tells the capturer when
+the window shows it, so that only one of them draws.
 
 The capturer reads a Windows monitor through `xcap`, which copies it from
 the desktop window's device context with `BitBlt` and `SRCCOPY`. Windows
@@ -46,11 +46,10 @@ copy lacks it. The flag can make the mouse cursor flicker.
 - **Availability.** A process whose window station is not visible, such as a
   service or an SSH session, gets no window. `opendyv doctor` reports the same
   check.
-
 - **Capture.** While the window shows a drawing or the update notice, the
   capturer copies the monitor itself, with `SRCCOPY | CAPTUREBLT`, so the
   video holds the window. At all other times it captures through `xcap` as
-  before, so a session without drawings never pays for the flag.
+  before, which keeps the cursor steady in a session without drawings.
 
 The window stays in screen captures. `WDA_EXCLUDEFROMCAPTURE` would keep it out
 of the video and let the capturer paint as before, but also out of the
