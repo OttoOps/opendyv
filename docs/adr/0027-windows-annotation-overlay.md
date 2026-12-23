@@ -20,6 +20,10 @@ the desktop window's device context with `BitBlt` and `SRCCOPY`. Windows
 documents `CAPTUREBLT` as the flag that includes layered windows, and that
 copy lacks it. The flag can make the mouse cursor flicker.
 
+On the Windows Server 2025 CI runner, a plain `SRCCOPY` copy of the screen
+held the overlay window too. We found no documentation that promises this for
+other Windows versions. The `windows_desktop` tests log it on every run.
+
 ## Decision
 
 `DesktopOverlay` opens a `win32` surface on Windows, in `run`, `gui` and
@@ -62,7 +66,9 @@ on Linux.
 
 ## Consequences
 
-- The mouse cursor can flicker on the local screen while drawings show.
+- The mouse cursor can flicker on the local screen while drawings show. If
+  plain copies prove to hold the window on every Windows version we support,
+  the flag and its separate copy can go.
 - The `windows_desktop` tests compare the composited desktop with the decoded
   video on every CI run, so a drawing that is missing or drawn twice in the
   video fails there.

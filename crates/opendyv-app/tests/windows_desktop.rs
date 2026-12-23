@@ -38,18 +38,29 @@ const KEY_A: u16 = 0x41;
 /// The tests share one screen, one keyboard focus and one overlay window class.
 static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+type Decoded = Arc<Mutex<Option<Vec<(usize, Frame)>>>>;
+
 struct Session {
     peer: MockPeer,
     server: MockServer,
     child: Child,
     log: Arc<Mutex<String>>,
     batch: u64,
+    /// Every frame decoded since a check of the video last looked, with its index, while one runs.
+    decoded: Decoded,
     _config: tempfile::TempDir,
 }
 
 impl Session {
     async fn start(args: &[&str]) -> Self {
-        let peer = MockPeer::new();
+        let decoded = Decoded::default();
+        let sink = Arc::clone(&decoded);
+        let peer = MockPeer::inspecting_frames(Arc::new(move |frame| {
+            if let Some(frames) = &mut *sink.lock().unwrap() {
+                frames.push((frame.index, frame.rgb.clone()));
+            }
+            Ok(())
+        }));
         let config = MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() };
         let server = MockServer::start(config).await.unwrap();
         let config = tempfile::tempdir().unwrap();
@@ -78,7 +89,7 @@ impl Session {
                 log.push('\n');
             }
         });
-        let session = Self { peer, server, child, log, batch: 0, _config: config };
+        let session = Self { peer, server, child, log, batch: 0, decoded, _config: config };
         session
             .wait_for("two decoded frames", |o| o.channel_opened && o.video.first().is_some_and(|v| v.frames >= 2))
             .await;
@@ -136,24 +147,25 @@ impl Session {
 
     /// Waits until a decoded frame passes `check`, then requires every later frame to pass it too.
     async fn video(&self, what: &str, check: impl Fn(&View) -> Result<(), String>) {
-        let mut last = String::from("no frame");
-        let frame_passes = |o: &PeerObservation, last: &mut String| {
-            let Some(frame) = o.video[0].rgb.as_deref() else { return false };
-            *last = check(&View::whole(frame, frame_size(frame))).err().unwrap_or_default();
-            last.is_empty()
-        };
-        if self.peer.wait_until(WAIT, |o| frame_passes(o, &mut last)).await.is_err() {
-            panic!("the video never showed {what}: {last}");
+        *self.decoded.lock().unwrap() = Some(Vec::new());
+        let (deadline, mut last) = (Instant::now() + WAIT, String::from("no frame"));
+        let mut held: Option<(Instant, usize)> = None;
+        while held.is_none_or(|(since, frames)| since.elapsed() < HOLD || frames < 6) {
+            assert!(Instant::now() < deadline, "the video did not hold {what}, {held:?}: {last}");
+            sleep(POLL).await;
+            let decoded = self.decoded.lock().unwrap().replace(Vec::new()).unwrap();
+            for (index, frame) in decoded {
+                let result = check(&View::whole(&frame, frame_size(&frame)));
+                match (&mut held, result) {
+                    (Some((_, frames)), Ok(())) => *frames += 1,
+                    (Some(_), Err(err)) => panic!("frame {index} of the video stopped showing {what}: {err}"),
+                    (None, Ok(())) => held = Some((Instant::now(), 1)),
+                    (None, Err(err)) => last = err,
+                }
+            }
         }
-        let (held, first) = (Instant::now(), self.peer.observation().video[0].frames);
-        let mut seen = first;
-        while held.elapsed() < HOLD || seen < first + 5 {
-            let after = seen;
-            let next = self.wait_for("another frame", |o| o.video[0].frames > after).await;
-            seen = next.video[0].frames;
-            assert!(frame_passes(&next, &mut last), "frame {seen} of the video stopped showing {what}: {last}");
-        }
-        report!("video: {what} in every decoded frame from {first} to {seen}");
+        *self.decoded.lock().unwrap() = None;
+        report!("video: {what} in {} consecutive decoded frames", held.unwrap().1);
     }
 
     fn logged(&self, line: &str) -> bool {
@@ -367,6 +379,21 @@ async fn focused_app() -> App {
     })
     .await;
     app
+}
+
+#[tokio::test]
+#[ignore = "needs a visible desktop, run only on a disposable Windows desktop"]
+async fn windows_doctor_reports_the_overlay_as_available() {
+    let config = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+        .args(["doctor", "--json"])
+        .env("OPENDYV_CONFIG_DIR", config.path())
+        .env("OPENDYV_NO_UPDATE_CHECK", "1")
+        .output();
+    let output = timeout(WAIT, output).await.unwrap().unwrap();
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = json!({"status": "available", "backend": "win32"});
+    assert_eq!(doctor["platform"]["desktop_annotations"], expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
