@@ -145,6 +145,9 @@ pub(crate) struct OverlayArea {
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 impl OverlayArea {
+    /// Holds no window pixel, so no drawing shows.
+    pub(crate) const NOWHERE: Self = Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+
     /// The window pixels a `width` x `height` window gives the area, or `None` when it covers none.
     fn bounds(&self, width: usize, height: usize) -> Option<Bounds> {
         let edge = |at: f64, extent: usize| (at * extent as f64).round().clamp(0.0, extent as f64) as usize;

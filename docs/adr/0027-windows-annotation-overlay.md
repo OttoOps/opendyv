@@ -16,9 +16,9 @@ trait, with `Sheet` as the picture and `OverlayLink` as the agreement with
 the capturer about who paints.
 
 The capturer reads a Windows monitor through `xcap`, which copies it from
-the desktop window's device context with `BitBlt` and `SRCCOPY`. The Desktop
-Window Manager composes every window, layered ones included, before that
-copy.
+the desktop window's device context with `BitBlt` and `SRCCOPY`. Windows
+documents `CAPTUREBLT` as the flag that includes layered windows, and that
+copy lacks it. The flag can make the mouse cursor flicker.
 
 ## Decision
 
@@ -37,11 +37,20 @@ copy.
   display discovery named. The monitor's handle, device name and rectangle are
   compared on every tick, and a change closes the window, since the drawings
   would land in the wrong place.
+- **App Lens.** The drawings follow the lens's rectangle. While the lens is
+  paused, because its window was minimized, closed or left the display, the
+  window shows no drawings, which would otherwise point at whatever is under
+  them. The Linux windows still leave them at their last place.
 - **Order.** It raises itself when it draws and when another window comes to
   the foreground, never on a timer.
 - **Availability.** A process whose window station is not visible, such as a
   service or an SSH session, gets no window. `opendyv doctor` reports the same
   check.
+
+- **Capture.** While the window shows a drawing or the update notice, the
+  capturer copies the monitor itself, with `SRCCOPY | CAPTUREBLT`, so the
+  video holds the window. At all other times it captures through `xcap` as
+  before, so a session without drawings never pays for the flag.
 
 The window stays in screen captures. `WDA_EXCLUDEFROMCAPTURE` would keep it out
 of the video and let the capturer paint as before, but also out of the
@@ -54,9 +63,10 @@ on Linux.
 
 ## Consequences
 
-- One copy of each drawing in the video depends on `xcap` recording layered
-  windows. The `windows_desktop` tests compare the composited desktop with the
-  decoded video on every CI run, so a change in either shows up there.
+- The mouse cursor can flicker on the local screen while drawings show.
+- The `windows_desktop` tests compare the composited desktop with the decoded
+  video on every CI run, so a drawing that is missing or drawn twice in the
+  video fails there.
 - An always-on-top window that opens without taking the foreground can cover
   drawings until the next drawing or foreground change.
 - A monitor that moves or changes size during a session ends the window for

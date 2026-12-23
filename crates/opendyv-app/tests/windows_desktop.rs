@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::io::Write;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,14 @@ use tokio::time::{sleep, timeout};
 #[path = "support/win32.rs"]
 mod win32;
 
-use win32::{App, Area, Overlay, click, press, screen_size, screenshot};
+use win32::{App, Area, Overlay, click, plain_screenshot, press, screen_size, screenshot};
+
+/// Prints a result past the test harness, which hides what passing tests print.
+macro_rules! report {
+    ($($part:tt)*) => {
+        let _ = writeln!(std::io::stderr(), $($part)*);
+    };
+}
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(40);
@@ -145,7 +153,7 @@ impl Session {
             seen = next.video[0].frames;
             assert!(frame_passes(&next, &mut last), "frame {seen} of the video stopped showing {what}: {last}");
         }
-        println!("video: {what} in every decoded frame from {first} to {seen}");
+        report!("video: {what} in every decoded frame from {first} to {seen}");
     }
 
     fn logged(&self, line: &str) -> bool {
@@ -336,7 +344,7 @@ async fn screen(what: &str, picture: (f64, f64), area: Area, check: impl Fn(&Vie
         }
         sleep(POLL).await;
     }
-    println!("screen: {what} held for {HOLD:?}");
+    report!("screen: {what} held for {HOLD:?}");
 }
 
 fn whole_screen() -> Area {
@@ -396,6 +404,8 @@ async fn windows_annotations_show_over_an_app_and_leave_it_the_input() {
     let drawing = session.draw().await;
     screen("the drawings once", picture, area, |view| drawing.drawn(view)).await;
     session.video("the drawings once", |view| drawing.drawn(view)).await;
+    let plain = drawing.drawn(&View::within(&plain_screenshot(), picture, area));
+    report!("a plain SRCCOPY copy of the screen holds the overlay window: {plain:?}");
     assert!(app.is_foreground(), "drawing took the foreground");
     assert_eq!(app.received().focus_lost, 0, "drawing took the focus");
 
@@ -506,6 +516,7 @@ async fn windows_annotations_follow_an_app_lens() {
     let _desktop = DESKTOP.lock().await;
     let (width, height) = screen_size();
     let (x, y, w, h) = (width / 10, height / 8, width / 2, height / 2);
+    let _behind = App::open(whole_screen(), PAPER, false);
     let app = App::open((x, y, w, h), PAPER, false);
     app.bring_forward();
     let mut session = Session::start(&["--app-lens", &format!("window={}", app.id())]).await;
@@ -520,6 +531,8 @@ async fn windows_annotations_follow_an_app_lens() {
     session.video("the drawings once in the moved lens", |view| drawing.drawn(view)).await;
 
     app.minimize(true);
+    let paused = "nothing over the window behind a paused lens";
+    screen(paused, picture, (moved.0, moved.1, w, h), |view| drawing.absent(view)).await;
     session
         .video("a paused lens without the app or the drawings", |view| {
             drawing.stroke_points().try_for_each(|at| view.expect("the pause curtain", at, Rgb::BLACK))
@@ -528,7 +541,12 @@ async fn windows_annotations_follow_an_app_lens() {
     assert_eq!(Overlay::find().map(|overlay| overlay.area), Some(whole_screen()), "the overlay left its display");
 
     app.minimize(false);
+    app.bring_forward();
     screen("the drawings over the restored lens", picture, (moved.0, moved.1, w, h), |view| drawing.drawn(view)).await;
     session.video("the drawings once in the restored lens", |view| drawing.drawn(view)).await;
+
+    drop(app);
+    let lost = "nothing over the window behind a closed lens target";
+    screen(lost, picture, (moved.0, moved.1, w, h), |view| drawing.absent(view)).await;
     session.finish().await;
 }

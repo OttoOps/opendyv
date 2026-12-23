@@ -1632,7 +1632,8 @@ mod lens {
 
         lensed.frame(&[WindowInfo { is_minimized: true, ..window(2, EDITOR, shifted) }]);
         assert!(lensed.lens().is_paused());
-        assert_eq!(link.area(), Some(area(shifted)), "a paused lens keeps the last place");
+        let paused = if cfg!(windows) { OverlayArea::NOWHERE } else { area(shifted) };
+        assert_eq!(link.area(), Some(paused), "a paused lens keeps the last place, and on Windows shows no drawing");
 
         lensed.slot.clear();
         lensed.frame(&[]);

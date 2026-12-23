@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod capture;
 pub mod display;
+#[cfg(target_os = "windows")]
+mod gdi;
 pub mod ghost;
 pub mod input;
 pub mod lens;

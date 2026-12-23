@@ -159,6 +159,8 @@ trait CaptureBackend {
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
+    /// Whether the next captures have to hold layered windows, such as the desktop overlay.
+    fn include_layered_windows(&mut self, _include: bool) {}
     fn source_frames_received(&self) -> Option<u64> {
         None
     }
@@ -775,6 +777,8 @@ impl H264ScreenCapturer {
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
+            #[cfg(target_os = "windows")]
+            backend.include_layered_windows(self.desktop.as_ref().is_some_and(OverlayLink::needs_capture));
             let frame = backend.capture_rgba(cancel)?;
             let returned = Instant::now();
             self.backend_name = backend.backend_name();
@@ -874,6 +878,7 @@ impl H264ScreenCapturer {
             match &view {
                 LensView::Off => link.set_area(None),
                 LensView::Shown(_, _, crop) => link.set_area(Some(crop.overlay_area((src_w, src_h)))),
+                LensView::Paused(_) if cfg!(windows) => link.set_area(Some(OverlayArea::NOWHERE)),
                 LensView::Paused(_) | LensView::Unanchored(_) => {}
             }
             let stale = received.zip(link.shown_until()).is_some_and(|(received, until)| received <= until);
@@ -1444,10 +1449,24 @@ mod xcap_backend {
 
     use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
     use crate::PlatformError;
-    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery};
+    use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
     struct XcapMonitorBackend {
         monitor: Option<Monitor>,
+        #[cfg(target_os = "windows")]
+        layered: bool,
+    }
+
+    impl XcapMonitorBackend {
+        #[cfg(target_os = "windows")]
+        fn capture_layered(&self, display: &DisplayInfo) -> Option<Result<Vec<u8>, PlatformError>> {
+            self.layered.then(|| crate::gdi::capture_layered(display))
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        fn capture_layered(&self, _: &DisplayInfo) -> Option<Result<Vec<u8>, PlatformError>> {
+            None
+        }
     }
 
     impl CaptureBackend for XcapMonitorBackend {
@@ -1461,20 +1480,29 @@ mod xcap_backend {
                 .as_ref()
                 .ok_or_else(|| PlatformError::Capture("xcap capture backend has been stopped".into()))?;
             let before = crate::display::xcap_display(monitor)?;
-            let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
+            let (width, height, rgba) = match self.capture_layered(&before) {
+                Some(rgba) => (before.width as usize, before.height as usize, rgba?),
+                None => {
+                    let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
+                    (img.width() as usize, img.height() as usize, img.into_raw())
+                }
+            };
             let after = crate::display::xcap_display(monitor)?;
             if before != after {
                 return Err(PlatformError::Capture(
                     "display geometry changed during capture; discarding uncertain frame".into(),
                 ));
             }
-            let width = img.width() as usize;
-            let height = img.height() as usize;
-            Ok(CapturedFrame { width, height, rgba: img.into_raw(), updated_display: Some(after), generation: 0 })
+            Ok(CapturedFrame { width, height, rgba, updated_display: Some(after), generation: 0 })
         }
 
         fn stop(&mut self) {
             self.monitor = None;
+        }
+
+        #[cfg(target_os = "windows")]
+        fn include_layered_windows(&mut self, include: bool) {
+            self.layered = include;
         }
     }
 
@@ -1499,7 +1527,11 @@ mod xcap_backend {
         let initial_source_size = (phys_w.max(16), phys_h.max(16));
 
         Ok(OpenedBackend {
-            backend: Box::new(XcapMonitorBackend { monitor: Some(monitor) }),
+            backend: Box::new(XcapMonitorBackend {
+                monitor: Some(monitor),
+                #[cfg(target_os = "windows")]
+                layered: false,
+            }),
             display: selected,
             coordinate_space,
             initial_source_size,
