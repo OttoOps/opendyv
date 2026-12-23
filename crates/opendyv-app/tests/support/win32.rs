@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FillRect, GdiFlush, GetDC, PAINTSTRUCT,
-    ReleaseDC, SRCCOPY, SelectObject,
+    ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -234,6 +234,16 @@ pub fn screen_size() -> (i32, i32) {
 
 /// Reads the primary display as the compositor shows it, layered windows included.
 pub fn screenshot() -> Frame {
+    copy_screen(SRCCOPY | CAPTUREBLT)
+}
+
+/// Reads the primary display with a plain `SRCCOPY`, which is not documented to include layered
+/// windows.
+pub fn plain_screenshot() -> Frame {
+    copy_screen(SRCCOPY)
+}
+
+fn copy_screen(operation: ROP_CODE) -> Frame {
     let (width, height) = screen_size();
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -255,7 +265,7 @@ pub fn screenshot() -> Frame {
         let memory = CreateCompatibleDC(Some(screen));
         let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
         let replaced = SelectObject(memory, bitmap.into());
-        let copied = BitBlt(memory, 0, 0, width, height, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT);
+        let copied = BitBlt(memory, 0, 0, width, height, Some(screen), 0, 0, operation);
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
         SelectObject(memory, replaced);

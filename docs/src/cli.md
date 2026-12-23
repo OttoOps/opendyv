@@ -771,6 +771,8 @@ shows a blank frame with a `[LENS PAUSED: ...]` caption, held keys and
 buttons are released, and every command except `release` is refused with
 `lens_paused` until the target is back. The lens never widens to the whole
 display. Annotations on your own screen are drawn over the lens's rectangle.
+On Windows they are hidden while the lens is paused, so they don't point at
+whatever is under it.
 `--dry-run` maps and checks lens coordinates without sending any input.
 
 #### Privacy profiles

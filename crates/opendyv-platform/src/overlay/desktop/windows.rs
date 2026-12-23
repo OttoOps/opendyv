@@ -6,9 +6,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
-    HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::{
@@ -26,6 +25,7 @@ use windows::core::{PCWSTR, w};
 use super::super::raster::{Rect, Sheet};
 use super::{AnnotationCapability, DISPLAY_MOVED, Surface};
 use crate::display::DisplayInfo;
+use crate::gdi::Canvas;
 
 pub(super) const BACKEND: &str = "win32";
 const CLASS: PCWSTR = w!("opendyv.annotations");
@@ -112,77 +112,6 @@ fn monitor_now(monitor: HMONITOR) -> Option<([u16; 32], RECT)> {
     known.then_some((info.szDevice, info.monitorInfo.rcMonitor))
 }
 
-/// The premultiplied BGRA picture that Windows composes the window from.
-struct Canvas {
-    dc: HDC,
-    bitmap: HBITMAP,
-    replaced: HGDIOBJ,
-    pixels: *mut u8,
-    bytes: usize,
-}
-
-impl Canvas {
-    fn new(size: SIZE) -> Result<Self, &'static str> {
-        let bytes = usize::try_from(size.cx)
-            .ok()
-            .zip(usize::try_from(size.cy).ok())
-            .and_then(|(width, height)| width.checked_mul(height)?.checked_mul(4))
-            .ok_or(TOO_LARGE)?;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size.cx,
-                biHeight: -size.cy,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = ptr::null_mut::<c_void>();
-        // SAFETY: `info` describes a top-down 32-bit bitmap of `bytes` bytes, whose zeroed memory
-        // GDI hands back in `pixels` and frees with the bitmap. Each failure frees what was made.
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() {
-                return Err(REFUSED);
-            }
-            let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0) {
-                Ok(bitmap) if !pixels.is_null() => bitmap,
-                _ => {
-                    let _ = DeleteDC(dc);
-                    return Err(REFUSED);
-                }
-            };
-            let replaced = SelectObject(dc, bitmap.into());
-            Ok(Self { dc, bitmap, replaced, pixels: pixels.cast(), bytes })
-        }
-    }
-
-    fn draw(&mut self, sheet: &Sheet, dirty: &[Rect]) {
-        // SAFETY: `pixels` points at `bytes` bytes that live as long as the selected bitmap, only
-        // this thread touches them, and the flush ends any GDI call still reading them.
-        let pixels = unsafe {
-            let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.pixels, self.bytes)
-        };
-        copy_bgra(sheet.rgba(), pixels, sheet.width(), dirty);
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        // SAFETY: both objects were made by `new` and are released once, the bitmap after it is
-        // deselected.
-        unsafe {
-            SelectObject(self.dc, self.replaced);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
 fn copy_bgra(rgba: &[u8], bgra: &mut [u8], stride: usize, areas: &[Rect]) {
     for area in areas {
         for y in area.y..area.y + area.height {
@@ -221,7 +150,7 @@ impl LayeredWindow {
         }
         let place = Place::find(display)?;
         let size = place.size();
-        let canvas = Canvas::new(size)?;
+        let canvas = Canvas::new(size).ok_or(REFUSED)?;
         let class = window_class().ok_or(REFUSED)?;
         // SAFETY: the class atom stays registered for the life of the process, and the window
         // belongs to this thread, which also pumps and destroys it.
@@ -269,7 +198,7 @@ impl LayeredWindow {
             hdcDst: HDC::default(),
             pptDst: ptr::null(),
             psize: &size,
-            hdcSrc: self.canvas.dc,
+            hdcSrc: self.canvas.dc(),
             pptSrc: &origin,
             crKey: COLORREF(0),
             pblend: &blend,
@@ -348,7 +277,7 @@ impl Surface for LayeredWindow {
             return Ok(false);
         }
         let Some(changed) = bounding(dirty) else { return Ok(true) };
-        self.canvas.draw(sheet, dirty);
+        copy_bgra(sheet.rgba(), self.canvas.pixels(), sheet.width(), dirty);
         self.compose(Some(&changed))?;
         self.raise()?;
         Ok(true)

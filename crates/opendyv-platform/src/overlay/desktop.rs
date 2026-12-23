@@ -153,6 +153,12 @@ impl OverlayLink {
         self.0.showing.load(Ordering::Acquire) && hidden.is_none_or(|since| since.elapsed() < HIDE_GRACE)
     }
 
+    /// Whether a capture has to hold the window for the drawings or the notice to reach the video.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn needs_capture(&self) -> bool {
+        self.shows_annotations() && self.0.overlay.as_ref().is_some_and(|overlay| !overlay.is_blank())
+    }
+
     /// Sets the picture whose pixels drawing coordinates address.
     pub fn set_picture(&self, picture: PictureSize) {
         let packed = u64::from(picture.width) << 32 | u64::from(picture.height);
