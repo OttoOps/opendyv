@@ -483,10 +483,9 @@ impl OverlayState {
         (current.0 != revision).then(|| current.clone())
     }
 
-    /// Whether the desktop window has nothing to show, neither a drawing nor the notice.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn is_blank(&self) -> bool {
-        self.drawings.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty() && self.notice().is_none()
+    pub(crate) fn has_drawings(&self) -> bool {
+        !self.drawings.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty()
     }
 
     pub fn snapshot(&self) -> Vec<OverlayDrawable> {

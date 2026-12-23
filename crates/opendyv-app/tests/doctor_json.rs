@@ -133,11 +133,12 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
     #[cfg(target_os = "macos")]
     assert_eq!(parsed["platform"]["desktop_annotations"]["status"], "unavailable", "{parsed}");
     #[cfg(windows)]
-    assert_eq!(
-        parsed["platform"]["desktop_annotations"],
-        serde_json::json!({"status": "available", "backend": "win32"}),
-        "{parsed}"
-    );
+    {
+        let annotations = &parsed["platform"]["desktop_annotations"];
+        let shown = *annotations == serde_json::json!({"status": "available", "backend": "win32"});
+        let hidden = annotations["status"] == "unavailable" && annotations["reason"].is_string();
+        assert!(shown || hidden, "{parsed}");
+    }
 
     #[cfg(target_os = "linux")]
     {

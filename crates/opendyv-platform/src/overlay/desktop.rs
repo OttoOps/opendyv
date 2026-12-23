@@ -156,7 +156,10 @@ impl OverlayLink {
     /// Whether a capture has to hold the window for the drawings or the notice to reach the video.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn needs_capture(&self) -> bool {
-        self.shows_annotations() && self.0.overlay.as_ref().is_some_and(|overlay| !overlay.is_blank())
+        self.shows_annotations()
+            && self.0.overlay.as_ref().is_some_and(|overlay| {
+                overlay.notice().is_some() || overlay.has_drawings() && self.area() != Some(OverlayArea::NOWHERE)
+            })
     }
 
     /// Sets the picture whose pixels drawing coordinates address.
@@ -568,6 +571,29 @@ mod tests {
         link.show(true);
         assert_eq!(link.picture(), (1280, 720));
         assert!(link.clone().shows_annotations());
+    }
+
+    #[test]
+    fn a_capture_has_to_hold_the_window_only_while_it_shows_something() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+        let overlay = Arc::new(OverlayState::new());
+        let picture = PictureSize { width: 64, height: 36 };
+        let link = OverlayLink::new_with_overlay(picture, Some(Arc::clone(&overlay)));
+        link.show(true);
+        assert!(!link.needs_capture(), "an empty window");
+
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        overlay.apply_command(&fill);
+        assert!(link.needs_capture(), "a drawing");
+        link.set_area(Some(OverlayArea::NOWHERE));
+        assert!(!link.needs_capture(), "a drawing a paused lens hides");
+        overlay.set_notice(Some(crate::overlay::OverlayNotice { title: "new".into(), detail: "version".into() }));
+        assert!(link.needs_capture(), "the notice, which a paused lens leaves up");
+        link.show(false);
+        assert!(!link.needs_capture(), "no window");
     }
 
     struct Flaky {
