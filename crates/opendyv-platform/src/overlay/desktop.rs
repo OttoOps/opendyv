@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use super::raster::{Rect, Sheet, coalesce_tile_mask, mark_rect_tiles};
 use super::{OverlayArea, OverlayState};
 use crate::display::{DisplayInfo, PictureSize};
@@ -23,14 +23,16 @@ pub use screen::{
 mod screen;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "windows")]
+mod windows;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
 mod xwayland;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const TICK: Duration = Duration::from_millis(33);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const RETRY_TICK: Duration = Duration::from_millis(4);
 /// Captures can lag the compositor, so the capturer paints again only once no frame can still show
 /// the closed window.
@@ -38,8 +40,8 @@ const HIDE_GRACE: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
-#[cfg(not(target_os = "linux"))]
-const NOT_LINUX: &str = "desktop annotations are only drawn on Linux so far";
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+const NOT_HERE: &str = "desktop annotations are only drawn on Linux and Windows so far";
 #[cfg(target_os = "linux")]
 const NO_DESKTOP: &str = "no X11 or Wayland desktop to draw on";
 const NO_THREAD: &str = "cannot start the overlay thread";
@@ -61,9 +63,14 @@ pub fn probe_desktop_annotations(display: Option<&DisplayInfo>) -> AnnotationCap
     probe(display, Instant::now() + PROBE_TIMEOUT)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn probe(_: Option<&DisplayInfo>, _: Instant) -> AnnotationCapability {
-    AnnotationCapability::Unavailable { reason: NOT_LINUX.into() }
+    AnnotationCapability::Unavailable { reason: NOT_HERE.into() }
+}
+
+#[cfg(target_os = "windows")]
+fn probe(_: Option<&DisplayInfo>, _: Instant) -> AnnotationCapability {
+    windows::capability()
 }
 
 #[cfg(target_os = "linux")]
@@ -84,7 +91,7 @@ fn probe(display: Option<&DisplayInfo>, deadline: Instant) -> AnnotationCapabili
 
 #[cfg(not(target_os = "linux"))]
 fn probe_screen(_: Option<&DisplayInfo>, _: Instant) -> AnnotationCapability {
-    AnnotationCapability::Unavailable { reason: NOT_LINUX.into() }
+    AnnotationCapability::Unavailable { reason: screen::NOT_LINUX.into() }
 }
 
 #[cfg(target_os = "linux")]
@@ -173,26 +180,26 @@ impl OverlayLink {
         }
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub(crate) fn area(&self) -> Option<OverlayArea> {
         *self.0.area.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub(crate) fn picture(&self) -> (usize, usize) {
         let packed = self.0.picture.load(Ordering::Acquire);
         ((packed >> 32) as usize, (packed & u64::from(u32::MAX)) as usize)
     }
 
-    /// The X11 window the overlay draws in while it is open, which window trackers list like any
-    /// other window. An App Lens leaves it out of what it masks: its pixels are the annotations.
+    /// The X11 or Win32 window the overlay draws in while it is open, which window trackers list
+    /// like any other window. An App Lens leaves it out of what it masks: its pixels are the annotations.
     pub(crate) fn window(&self) -> Option<WindowId> {
         Some(self.0.window.load(Ordering::Acquire)).filter(|&id| id != 0).map(WindowId)
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-    pub(crate) fn set_window(&self, window: Option<u32>) {
-        self.0.window.store(window.map_or(0, u64::from), Ordering::Release);
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn set_window(&self, window: Option<u64>) {
+        self.0.window.store(window.unwrap_or(0), Ordering::Release);
     }
 
     pub(crate) fn show(&self, showing: bool) {
@@ -200,7 +207,7 @@ impl OverlayLink {
         self.0.showing.store(showing, Ordering::Release);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn hide(&self, since: Instant) {
         *self.0.hidden.lock().unwrap_or_else(|e| e.into_inner()) = Some(since);
     }
@@ -211,7 +218,7 @@ impl OverlayLink {
         *self.0.shown_until.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub(crate) fn closed(&self, shown_until: Instant) {
         *self.0.shown_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown_until);
     }
@@ -293,21 +300,21 @@ impl Drop for DesktopOverlay {
 
 type Ready = mpsc::SyncSender<Result<&'static str, &'static str>>;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run(_: &DisplayInfo, _: Arc<OverlayState>, _: &OverlayLink, _: &AtomicBool, ready: &Ready) -> Option<&'static str> {
-    let _ = ready.send(Err(NOT_LINUX));
+    let _ = ready.send(Err(NOT_HERE));
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 trait Surface {
     fn size(&self) -> (usize, usize);
     /// Whether the window is on screen; drawings it holds while hidden are not shown.
     fn visible(&self) -> bool {
         true
     }
-    /// The X11 window id, for a surface that is an X11 window.
-    fn x11_window(&self) -> Option<u32> {
+    /// The id window trackers list the surface under, for an X11 or Win32 window.
+    fn window_id(&self) -> Option<u64> {
         None
     }
     /// Handles pending events; returns `true` when the window must be drawn again in full.
@@ -315,10 +322,12 @@ trait Surface {
     /// Shows `sheet`, whose `dirty` areas changed; returns `false` to be asked again later.
     fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str>;
     /// Window pixels per display point.
+    #[cfg(target_os = "linux")]
     fn scale(&self) -> f64 {
         1.0
     }
     /// The pointer and keyboard input received since the last call, for a window that takes it.
+    #[cfg(target_os = "linux")]
     fn take_input(&mut self) -> Vec<screen::Pointer> {
         Vec::new()
     }
@@ -326,7 +335,7 @@ trait Surface {
 
 #[cfg(target_os = "linux")]
 const NO_DISPLAYS: &str = "cannot read the displays to draw on";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const DISPLAY_MOVED: &str = "the display to draw on is gone or has moved";
 
 /// Whether `now` is `display` where it was: the tools' screen guards name the display, so they
@@ -370,8 +379,13 @@ fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), &'sta
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open(display: &DisplayInfo) -> Result<(Box<dyn Surface>, &'static str), &'static str> {
+    Ok((Box::new(windows::LayeredWindow::open(display)?), windows::BACKEND))
+}
+
 /// Shows the window until `stop`, and returns why it closed when that came first.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn run(
     display: &DisplayInfo,
     overlay: Arc<OverlayState>,
@@ -386,7 +400,7 @@ fn run(
             return None;
         }
     };
-    link.set_window(surface.x11_window());
+    link.set_window(surface.window_id());
     if ready.send(Ok(backend)).is_err() {
         link.set_window(None);
         return None;
@@ -409,7 +423,7 @@ fn run(
 /// after that. Showing an empty sheet clears it, since a frame from before then holds no drawing
 /// the capturer would paint again. While the window is hidden, the capturer paints the drawings
 /// as it does after a close.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn show(
     backend: &'static str,
     surface: &mut dyn Surface,

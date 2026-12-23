@@ -555,8 +555,8 @@ impl Surface for X11Surface {
         (usize::from(self.size.0), usize::from(self.size.1))
     }
 
-    fn x11_window(&self) -> Option<u32> {
-        Some(self.window)
+    fn window_id(&self) -> Option<u64> {
+        Some(self.window.into())
     }
 
     fn take_input(&mut self) -> Vec<Pointer> {

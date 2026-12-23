@@ -130,8 +130,14 @@ fn doctor_json_emits_single_json_object_on_stdout_when_wayland_falls_back() {
     assert!(parsed["readiness"]["capture"]["status"].is_string(), "missing capture readiness: {parsed}");
     assert!(parsed["readiness"]["input"]["status"].is_string(), "missing input readiness: {parsed}");
     assert!(parsed["readiness"]["audio"]["status"].is_string(), "missing audio readiness: {parsed}");
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     assert_eq!(parsed["platform"]["desktop_annotations"]["status"], "unavailable", "{parsed}");
+    #[cfg(windows)]
+    assert_eq!(
+        parsed["platform"]["desktop_annotations"],
+        serde_json::json!({"status": "available", "backend": "win32"}),
+        "{parsed}"
+    );
 
     #[cfg(target_os = "linux")]
     {

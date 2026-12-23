@@ -7,11 +7,11 @@ use opendyv_protocol::CommandPoint;
 use super::{DEFAULT_RGBA, OverlayDrawable, OverlayNotice, OverlayState, OverlayStyle, drawing_color, normalized};
 
 const LABEL_SIZE: f64 = 20.0;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 const NOTICE_ROWS: f64 = 60.0;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 const NOTICE_BACKDROP: Rgba = [15, 23, 42, 224];
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 const NOTICE_TEXT: [Rgba; 2] = [[255, 255, 255, 255], [203, 213, 225, 255]];
 const MAX_LABEL_BYTES: usize = 1024;
 const MAX_RASTER_WORK: usize = 1 << 25;
@@ -117,7 +117,7 @@ impl Annotations {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rect {
     pub(crate) x: usize,
@@ -135,7 +135,7 @@ impl From<Bounds> for Rect {
 /// Where a window over the display shows the picture, as fractions of the window's width and
 /// height, such as the desktop rectangle an App Lens streams.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) struct OverlayArea {
     pub(crate) x: f64,
     pub(crate) y: f64,
@@ -143,7 +143,7 @@ pub(crate) struct OverlayArea {
     pub(crate) height: f64,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 impl OverlayArea {
     /// The window pixels a `width` x `height` window gives the area, or `None` when it covers none.
     fn bounds(&self, width: usize, height: usize) -> Option<Bounds> {
@@ -158,7 +158,7 @@ impl OverlayArea {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 struct Notice {
     overlay: Arc<OverlayState>,
     revision: u64,
@@ -166,7 +166,7 @@ struct Notice {
     layer: Option<Layer>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 impl Notice {
     fn refresh(&mut self) -> bool {
         let Some((revision, notice)) = self.overlay.notice_since(self.revision) else { return false };
@@ -184,7 +184,7 @@ impl Notice {
 
 /// Coalesces a `tiles_x` x `tiles_y` boolean tile mask into minimal non-overlapping pixel `Rect`s
 /// clamped to `width` x `height`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn coalesce_tile_mask(
     mask: &[bool],
     tiles_x: usize,
@@ -252,7 +252,7 @@ pub(crate) fn coalesce_tile_mask(
     rects
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 fn tile_rect(tx0: usize, ty0: usize, tx1: usize, ty1: usize, width: usize, height: usize) -> Rect {
     let x = tx0 * TILE_SIZE;
     let y = ty0 * TILE_SIZE;
@@ -262,7 +262,7 @@ fn tile_rect(tx0: usize, ty0: usize, tx1: usize, ty1: usize, width: usize, heigh
 }
 
 /// Marks every tile overlapping `rect` in a `tiles_x` x `tiles_y` mask.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn mark_rect_tiles(mask: &mut [bool], tiles_x: usize, tiles_y: usize, rect: Rect) {
     if rect.width == 0 || rect.height == 0 || tiles_x == 0 || tiles_y == 0 {
         return;
@@ -279,7 +279,7 @@ pub(crate) fn mark_rect_tiles(mask: &mut [bool], tiles_x: usize, tiles_y: usize,
 
 /// The drawings, and the notice over them, as a transparent, premultiplied RGBA picture for a
 /// window over the display.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) struct Sheet {
     annotations: Annotations,
     notice: Notice,
@@ -294,7 +294,7 @@ pub(crate) struct Sheet {
     rgba: Vec<u8>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 impl Sheet {
     pub(crate) fn new(overlay: Arc<OverlayState>) -> Self {
         let notice = Notice { overlay: Arc::clone(&overlay), revision: 0, notice: None, layer: None };
@@ -337,6 +337,7 @@ impl Sheet {
         (self.tiles_x, self.tiles_y)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn occupied_tiles(&self) -> &[bool] {
         &self.occupied
     }
@@ -481,7 +482,7 @@ impl Sheet {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 fn zero_bounds(rgba: &mut [u8], stride: usize, bounds: Bounds) {
     let row_bytes = stride * 4;
     let x_start = bounds.x0 * 4;
@@ -833,7 +834,7 @@ impl<'a> Canvas<'a> {
 
 struct Layer {
     space: Space,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     bounds: Option<Bounds>,
     tiles_x: usize,
     tiles: Vec<Option<Tile>>,
@@ -930,7 +931,7 @@ impl Layer {
 
     /// Draws `notice` as a card in the top-right corner, sized from the window's height rather
     /// than the picture's, so it reads the same whatever the video size.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn notice(notice: Option<&OverlayNotice>, space: Space) -> Self {
         let (Some(notice), Some(fonts)) = (notice, Fonts::cached()) else { return Self::empty(space) };
         let size = (space.height as f64 / NOTICE_ROWS).clamp(12.0, 96.0);
@@ -961,7 +962,7 @@ impl Layer {
 
     /// Copies the drawn pixels into an RGBA buffer `stride` pixels wide with the layer's top-left
     /// corner at `(ox, oy)`, marking every touched window tile in `occupied`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn write_at_marking(
         &self,
         rgba: &mut [u8],
@@ -996,7 +997,7 @@ impl Layer {
 
     /// Copies the drawn pixels that fall inside `clip` (in window coordinates) into `rgba`,
     /// returning `true` if any pixel was written.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn write_clipped(&self, rgba: &mut [u8], stride: usize, (ox, oy): (usize, usize), clip: Bounds) -> bool {
         let Some(local_clip) = Bounds {
             x0: clip.x0.saturating_sub(ox),
@@ -1043,7 +1044,7 @@ impl Layer {
     }
 
     /// Composites drawn pixels inside `clip` over `rgba`, returning `true` if any pixel was written.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn over_clipped(&self, rgba: &mut [u8], stride: usize, clip: Bounds) -> bool {
         let Some(local_clip) = clip.intersect(Bounds { x0: 0, y0: 0, x1: self.space.width, y1: self.space.height })
         else {
@@ -1089,7 +1090,7 @@ impl Layer {
         wrote
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn over_marking(&self, rgba: &mut [u8], stride: usize, occupied: &mut [bool], win_tiles_x: usize) {
         let frame = rgba.as_chunks_mut::<4>().0;
         for &idx in &self.active {
@@ -1269,7 +1270,7 @@ fn rect_coverage((x, y): Point, [x0, y0, x1, y1]: [f64; 4]) -> f64 {
     span(x, x0, x1) * span(y, y0, y1)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 fn rounded_coverage((x, y): Point, [x0, y0, x1, y1]: [f64; 4], radius: f64) -> f64 {
     let radius = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
     let dx = (x - (x0 + x1) / 2.0).abs() - ((x1 - x0) / 2.0 - radius);

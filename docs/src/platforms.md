@@ -211,6 +211,10 @@ video and the launcher preview. Ghost desktops never get one.
   X11 window above, opened on GNOME's XWayland over the XWayland output that
   shows the shared monitor. The session stays on Wayland, and input and
   capture still go through the portal.
+- **Windows.** The window is a topmost layered Win32 window over the shared
+  monitor, at its physical pixels, that passes clicks through and never
+  activates. A service or an SSH session has no visible desktop, so it gets
+  no window.
 
 `opendyv doctor` reports whether your desktop can show the window as
 `Screen overlay`, and in `--json` as `platform.desktop_annotations`, without
@@ -220,8 +224,10 @@ While the window is on screen, the video carries it as captured, so each
 drawing reaches Skydive once. Without a window, such as on an X11 desktop
 with no compositing manager, the launcher preview and the video still show
 the drawings. `--no-desktop-overlay` keeps the drawings off your screen.
-Windows and macOS draw them only in the video and the preview so far. See
-[ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md).
+macOS draws them only in the video and the preview so far. See
+[ADR-0007](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0007-desktop-annotation-overlay.md)
+and, for Windows,
+[ADR-0027](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0027-windows-annotation-overlay.md).
 
 The mask editor's [on-screen tools](cli.md#opendyv-gui), a zone selector
 and a zone outline, use the same windows on X11 and on `wlr-layer-shell`
@@ -234,8 +240,8 @@ Each session logs the window's state once, and while the session runs
 `opendyv gui` shows it as `Screen window` beside the annotation preview:
 
 - `Opened a window over the shared display for annotations (x11)`,
-  `(wlr-layer-shell)` or `(xwayland)`: the window opened. A screen locker or
-  another window above it can still hide the drawings.
+  `(wlr-layer-shell)`, `(xwayland)` or `(win32)`: the window opened. A screen
+  locker or another window above it can still hide the drawings.
 - `Annotations stay off your screen (<why>); <where they show>`: no window
   opened, and `<why>` is `--no-desktop-overlay`, `ghost desktop`, or a fixed
   reason the window could not open. When the desktop lacks what the window
@@ -245,8 +251,8 @@ Each session logs the window's state once, and while the session runs
   launcher preview.
 - The same line with `(the window closed: <reason>)`: the window closed
   during the session, for example because the X11 compositing manager
-  stopped or GNOME moved the shared monitor. The session logs it once, and
-  the video carries the drawings from then on.
+  stopped, or the shared monitor moved or changed size. The session logs it
+  once, and the video carries the drawings from then on.
 
 None of these lines repeats for each drawing or frame. A command result such
 as `ink -> ok=true (annotations changed)` means the session took the drawing,
@@ -423,6 +429,11 @@ CI builds and tests `Win32WindowTracker` on `windows-latest` (including
 synthetic conversion/matching fixtures, live `EnumWindows`/`WindowFromPoint`
 and `privacy status`/`list` checks), and starts the CLI on a disposable Windows
 desktop to stream H.264 to a local mock peer with audio and input disabled. The
+same run draws annotations over a synthetic app and compares screenshots of the
+desktop with the decoded video: before and after each clear and shutdown, with
+clicks and keys sent through the window, under a region mask, over a moving and
+a minimized App Lens, and with the window lost or turned off. It has one
+monitor, so a second monitor and mixed scale factors remain manual checks. The
 release job extracts the ZIP and checks the version, `doctor --json` and a
 dry-run pointer command.
 

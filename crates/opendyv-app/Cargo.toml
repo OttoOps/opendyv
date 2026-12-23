@@ -53,3 +53,6 @@ tokio = { workspace = true, features = ["test-util"] }
 opendyv-lab = { path = "../opendyv-lab" }
 opendyv-platform = { path = "../opendyv-platform", features = ["test-support"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }

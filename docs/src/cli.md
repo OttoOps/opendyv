@@ -62,7 +62,7 @@ tries again. `opendyv mcp`, [the launcher](#updates-in-the-launcher) and
 every session that shows the screen notice below start the same check, so
 you get notices without a terminal.
 
-On Linux, a session on your own desktop that opens the
+On Linux and Windows, a session on your own desktop that opens the
 [annotation window](platforms.md#annotations-on-the-desktop) shows the
 notice there too, as a small card in the top-right corner of the screen:
 `opendyv <version> is available`, with "Ask your agent to update opendyv
@@ -331,7 +331,8 @@ session ends the run.
   `--no-audio` is also passed. Pass `--no-video --no-audio` for signaling and
   DataChannel only.
 - `--no-desktop-overlay`: keep annotations off the local screen. By default,
-  on Linux, a click-through window over the shared display shows them; see
+  on Linux and Windows, a click-through window over the shared display shows
+  them; see
   [Annotations on the desktop](platforms.md#annotations-on-the-desktop). The
   video and the launcher preview show them either way.
 - `--no-audio`: disable microphone capture, remote audio playback, and WebRTC

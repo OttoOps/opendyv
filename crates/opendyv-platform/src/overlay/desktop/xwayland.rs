@@ -115,8 +115,8 @@ impl Surface for XwaylandSurface {
         self.window.mapped()
     }
 
-    fn x11_window(&self) -> Option<u32> {
-        self.window.x11_window()
+    fn window_id(&self) -> Option<u64> {
+        self.window.window_id()
     }
 
     fn pump(&mut self) -> Result<bool, &'static str> {

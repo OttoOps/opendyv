@@ -101,7 +101,7 @@ for work in progress.
 | Desktop use | ✅ Regular use by the maintainer | ✅ Working sessions reported by contributors | Awaiting a live desktop test |
 | Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon tarball](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
 | Binary signing | No binary signature | [Unsigned executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
-| Automated coverage | [X11 and Wayland lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | [Capture with a mock peer](https://ottoops.com/opendyv/platforms.html#windows) | [arm64 builds and tests](https://ottoops.com/opendyv/platforms.html#macos) |
+| Automated coverage | [X11 and Wayland lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | [Capture and annotations with a mock peer](https://ottoops.com/opendyv/platforms.html#windows) | [arm64 builds and tests](https://ottoops.com/opendyv/platforms.html#macos) |
 | Checks still to record | [Full Ubuntu checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) on GNOME Wayland and native X11 | [Mixed-DPI input and audio devices](https://ottoops.com/opendyv/platforms.html#windows) | [Screen Recording, Accessibility and microphone permissions](https://ottoops.com/opendyv/platforms.html#macos) |
 
 ### What works today
@@ -109,7 +109,7 @@ for work in progress.
 | Feature | What you can do |
 |---|---|
 | [Live sessions](https://ottoops.com/opendyv/cli.html#opendyv-run-prompt) | Stream H.264 video over WebRTC, send prompts and let Skydive control the desktop. Use `--dry-run` to inspect commands without injecting input. |
-| [Launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui) | Check what you will share, review requests and follow annotations. On Linux you can also see [annotations on the desktop](https://ottoops.com/opendyv/platforms.html#annotations-on-the-desktop). |
+| [Launcher](https://ottoops.com/opendyv/cli.html#opendyv-gui) | Check what you will share, review requests and follow annotations. On Linux and Windows you can also see [annotations on the desktop](https://ottoops.com/opendyv/platforms.html#annotations-on-the-desktop). |
 | [Privacy controls](https://ottoops.com/opendyv/security.html#privacy-firewall) | Mask sensitive areas before encoding, restrict input and save profiles. Raise the curtain to blank the video and stop agent input. Microphone muting depends on the profile. |
 | [App Lens](https://ottoops.com/opendyv/cli.html#app-lens) | Limit sharing to an app, window or workspace. [Platform support](https://ottoops.com/opendyv/platforms.html#privacy-capabilities-by-platform) varies. The Wayland portal lens is watch-only. |
 | [Ghost desktops](https://ottoops.com/opendyv/platforms.html#ghost-desktops) · Linux | Run separate Sway desktops concurrently. Take over and hand back control in the launcher. Video continues during takeover. |

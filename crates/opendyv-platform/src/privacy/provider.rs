@@ -260,7 +260,7 @@ impl PrivacyMaskProvider {
     }
 
     /// Binds the session's live desktop annotation overlay link so capture, input checks, and
-    /// pending-window queries observe its exact X11 window id (and its clearance on close).
+    /// pending-window queries observe its exact window id (and its clearance on close).
     pub fn set_desktop_overlay(&self, link: Option<OverlayLink>) {
         self.overlay_link.store(link.map(Arc::new));
         self.overlay.store(0, Ordering::Release);
