@@ -2,7 +2,8 @@
 
 ## Install a release
 
-On Windows x64, follow the [Windows ZIP instructions](#windows-zip).
+On Windows x64, [install from the Microsoft Store](#microsoft-store) or use
+the portable [Windows ZIP](#windows-zip).
 On macOS, follow the [macOS archive instructions](#macos-archive).
 
 ### Linux packages and archives
@@ -36,11 +37,42 @@ On older Debian or Ubuntu releases, or if your repositories lack
 `libxdo.so.3`, [build from source](#build-from-source).
 The archive uses the same binary and requires the same libraries.
 
+### Microsoft Store
+
+The Store package needs an x64 PC with Windows 10 version 2004 or later.
+Open [opendyv in the Microsoft Store](https://apps.microsoft.com/detail/9P69THCWDTQJ),
+check that the publisher is Otto Ops LLC and install it. Microsoft signs
+the package.
+
+Open **opendyv** from the Start menu. The launcher starts disconnected and
+stays in dry run until you quit. Dry run blocks mouse and keyboard input
+from Skydive. It doesn't stop sharing. When you choose **Connect** or send
+a prompt, Skydive receives your screen and microphone audio by default.
+
+The package also adds an `opendyv` command. To check your setup without
+starting a session, open PowerShell and run
+
+```powershell
+opendyv doctor --json
+```
+
+If you also have a portable copy, run `Get-Command opendyv -All` to see which
+one PowerShell runs first. To connect without sharing your screen or
+microphone, start the launcher with
+`opendyv gui --dry-run --no-audio --no-video`. The default endpoint has
+[rejected offers without audio](troubleshooting.md#live-session-rejected-before-sessioncreated).
+Read [Windows desktop checks](platforms.md#windows) and the
+[launcher options](cli.md#opendyv-gui) before you enable live input.
+
+The Microsoft Store delivers updates to this package. To check for one, open
+**Microsoft Store > Library**. `opendyv update` can't update the Store
+package. It updates the [portable ZIP](#windows-zip) build from GitHub
+releases, which can get a new version before the Store does.
+
 ### Windows ZIP
 
 The portable Windows executable is [unsigned](code-signing.md#portable-windows-releases).
-Verify the ZIP before you run it. The [Microsoft Store listing](https://github.com/OttoOps/opendyv/issues/198)
-is still pending.
+Verify the ZIP before you run it.
 
 Download `opendyv-<version>-x86_64-pc-windows-msvc.zip` and `SHA256SUMS` from
 the [same release](https://github.com/OttoOps/opendyv/releases/latest) into
@@ -142,8 +174,9 @@ Standalone updates support Linux x86_64 GNU, Windows x64 MSVC, and macOS
 arm64 from the first release with macOS archives. An Intel Mac can update only
 as far as v0.43.2, with `opendyv update --version 0.43.2`. For later versions,
 [build from source](#build-from-source).
-On Windows, open PowerShell in the private directory where you extracted
-the [Windows ZIP](#windows-zip). Run `.\opendyv.exe update --check` to check
+The [Microsoft Store](#microsoft-store) updates the package you install from it.
+For the portable build, open PowerShell in the private directory where you
+extracted the [Windows ZIP](#windows-zip). Run `.\opendyv.exe update --check` to check
 for a newer version and `.\opendyv.exe update` to install it. If the release
 has no Windows ZIP, [build with MSVC](#windows).
 

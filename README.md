@@ -122,8 +122,8 @@ for work in progress.
 
 ### Up next
 
-- **Windows distribution** · [Microsoft Store publication](https://github.com/OttoOps/opendyv/issues/198)
-  remains open under [#196](https://github.com/OttoOps/opendyv/issues/196).
+- **Windows distribution** · opendyv is in the [Microsoft Store](https://ottoops.com/opendyv/getting-started.html#microsoft-store).
+  A recorded install test remains open in [#198](https://github.com/OttoOps/opendyv/issues/198).
   The portable ZIP remains unsigned. [SignPath signing](https://github.com/OttoOps/opendyv/issues/197)
   is no longer planned.
 - **Desktop verification** · Check a live macOS session with permissions

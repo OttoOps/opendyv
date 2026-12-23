@@ -19,8 +19,8 @@ The portable ZIP contains an **unsigned** `opendyv.exe`. The project
 [closed the SignPath proposal](https://github.com/OttoOps/opendyv/issues/197)
 and keeps Authenticode signing disabled. Verify the [ZIP checksum and build
 provenance](getting-started.md#windows-zip) before running the executable.
-The [Microsoft Store listing](https://github.com/OttoOps/opendyv/issues/198)
-is a separate effort.
+The [Microsoft Store package](getting-started.md#microsoft-store) is
+separate, and Microsoft signs it.
 
 The release workflow retains an optional [SignPath.io](https://signpath.io/)
 step. If enabled after approval, it would use a certificate held by
