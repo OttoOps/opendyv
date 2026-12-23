@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_imports))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -398,7 +398,7 @@ impl OverlayState {
         Self { unbounded: true, ..Self::default() }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn wake_seq(&self) -> u64 {
         *self.wake.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -411,7 +411,7 @@ impl OverlayState {
 
     /// Waits up to `timeout` for `wake_seq` to advance past `seen` or for `stop` to become true.
     /// Returns `true` when `stop` is set.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn wait_for_change(&self, seen: u64, timeout: Duration, stop: &AtomicBool) -> bool {
         let mut seq = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + timeout;

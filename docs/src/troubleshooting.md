@@ -105,7 +105,8 @@ one of the backends in
 Run `opendyv doctor` and read `Screen overlay`. When it says `unavailable`,
 your desktop cannot show the transparent window that puts drawings on your
 screen, and the reason names what is missing. GNOME Wayland needs its
-XWayland on `$DISPLAY`, and an X11 desktop needs a compositing manager.
+XWayland on `$DISPLAY`, an X11 desktop needs a compositing manager, and
+Windows needs a signed-in desktop rather than a service or an SSH session.
 Skydive's drawings still reach the shared video, and `opendyv gui` shows
 them in its preview. `unknown` means the display server did not answer the check.
 

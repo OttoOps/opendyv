@@ -315,9 +315,9 @@ commands look right, and drop `--no-audio` when you want live voice audio. On
 Wayland, screen sharing can prompt even in dry run. Live control can
 prompt separately for [input permission](platforms.md#portal-and-eis).
 
-Skydive's callouts and ink reach the screen video it sees. On Linux, they
-also appear on your screen in a
-[click-through window](platforms.md#annotations-on-the-desktop). Elsewhere,
+Skydive's callouts and ink reach the screen video it sees. On Linux and
+Windows, they also appear on your screen in a
+[click-through window](platforms.md#annotations-on-the-desktop). On macOS,
 open the [floating launcher](cli.md#opendyv-gui) with
 `opendyv gui --dry-run --no-audio` and send a prompt to see them in its
 preview. This shares your screen. Add `--no-video` to keep the session text

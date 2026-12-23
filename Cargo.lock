@@ -3329,6 +3329,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows 0.101.0",
  "windows-sys 0.101.0",
  "winreg",
  "zip",

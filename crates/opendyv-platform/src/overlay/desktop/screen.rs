@@ -27,7 +27,7 @@ const GAP: f64 = 1.0;
 /// How far the guard around each border line reaches past it, for drawing that blurs its edges.
 const SPILL: f64 = 1.0;
 #[cfg(not(target_os = "linux"))]
-const NOT_LINUX: &str = "on-screen mask tools are only drawn on Linux so far";
+pub(super) const NOT_LINUX: &str = "on-screen mask tools are only drawn on Linux so far";
 
 /// Input the selection window received, in window pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
