@@ -50,6 +50,8 @@ fn deserialize_present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'
 pub enum ProtocolError {
     #[error("event exceeds maximum 64 KiB wire limit ({size} bytes)")]
     EventTooLarge { size: usize },
+    #[error("bootstrap session payload exceeds 8 MiB limit ({size} bytes)")]
+    BootstrapTooLarge { size: usize },
     #[error("offer payload exceeds 10 MiB limit ({size} bytes)")]
     OfferTooLarge { size: usize },
     #[error(transparent)]

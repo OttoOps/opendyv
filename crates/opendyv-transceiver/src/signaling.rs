@@ -97,7 +97,7 @@ impl SignalingClient {
         let bootstrap = self.prepare_session(bootstrap);
         let session_bytes = serde_json::to_vec(&bootstrap).map_err(ProtocolError::from)?;
         if session_bytes.len() > MAX_BOOTSTRAP_BYTES {
-            return Err(ProtocolError::OfferTooLarge { size: session_bytes.len() }.into());
+            return Err(ProtocolError::BootstrapTooLarge { size: session_bytes.len() }.into());
         }
 
         let body = OfferRequest { session: bootstrap, transport: OfferTransport::offer_with_dcid(sdp_offer, dcid) };
@@ -305,5 +305,54 @@ mod tests {
         assert!(matches!(err, TransceiverError::Network(_)), "{shown}");
         assert!(!shown.contains("synthetic-path-secret"), "leaked URL path: {shown}");
         assert!(!shown.contains("synthetic-query-secret"), "leaked URL query: {shown}");
+    }
+
+    #[tokio::test]
+    async fn size_checks_distinguish_bootstrap_limit_from_offer_limit() {
+        let creds = Credentials {
+            access_token: "synthetic-test-token".into(),
+            account_id: None,
+            source: opendyv_auth::AuthSource::EnvVar,
+        };
+        let empty_context_overhead =
+            serde_json::to_vec(&SkydiveAppBootstrap { context: Some(String::new()), ..Default::default() })
+                .unwrap()
+                .len();
+
+        let over_bootstrap = SkydiveAppBootstrap {
+            context: Some("a".repeat(MAX_BOOTSTRAP_BYTES - empty_context_overhead + 1)),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_vec(&over_bootstrap).unwrap().len(), MAX_BOOTSTRAP_BYTES + 1);
+        let client = SignalingClient::new(Some("http://127.0.0.1:1/realtime/sd"), None).unwrap();
+        let err = client.exchange_offer(&creds, over_bootstrap, "v=0".into()).await.unwrap_err();
+        assert!(
+            matches!(err, TransceiverError::Protocol(ProtocolError::BootstrapTooLarge { size }) if size == MAX_BOOTSTRAP_BYTES + 1),
+            "{err}"
+        );
+        let shown = err.to_string();
+        assert!(shown.contains("8 MiB"), "{shown}");
+        assert!(!shown.contains("10 MiB"), "{shown}");
+
+        let exact_bootstrap = SkydiveAppBootstrap {
+            context: Some("a".repeat(MAX_BOOTSTRAP_BYTES - empty_context_overhead)),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_vec(&exact_bootstrap).unwrap().len(), MAX_BOOTSTRAP_BYTES);
+        let empty_sdp_offer_len = serde_json::to_vec(&OfferRequest {
+            session: exact_bootstrap.clone(),
+            transport: OfferTransport::offer(String::new()),
+        })
+        .unwrap()
+        .len();
+        let over_offer_sdp = "b".repeat(MAX_OFFER_BYTES - empty_sdp_offer_len + 1);
+        let err = client.exchange_offer(&creds, exact_bootstrap, over_offer_sdp).await.unwrap_err();
+        assert!(
+            matches!(err, TransceiverError::Protocol(ProtocolError::OfferTooLarge { size }) if size == MAX_OFFER_BYTES + 1),
+            "{err}"
+        );
+        let shown = err.to_string();
+        assert!(shown.contains("10 MiB"), "{shown}");
+        assert!(!shown.contains("8 MiB"), "{shown}");
     }
 }

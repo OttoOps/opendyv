@@ -1528,6 +1528,9 @@ async fn wait_for_dc_closing_or_closed(dc: &Arc<dyn DataChannel>) {
 fn sanitize_wire_parse_error(err: &ProtocolError) -> String {
     match err {
         ProtocolError::EventTooLarge { size } => format!("event exceeds maximum 64 KiB wire limit ({size} bytes)"),
+        ProtocolError::BootstrapTooLarge { size } => {
+            format!("bootstrap session payload exceeds 8 MiB limit ({size} bytes)")
+        }
         ProtocolError::OfferTooLarge { size } => format!("offer payload exceeds 10 MiB limit ({size} bytes)"),
         ProtocolError::InvalidWire(diagnostic) => diagnostic.to_string(),
         ProtocolError::InvalidJson(json_err) => format!(
@@ -2787,6 +2790,19 @@ a=end-of-candidates\r\n";
         let err = ServerEvent::parse_wire(&payload).unwrap_err();
         assert!(matches!(err, ProtocolError::EventTooLarge { .. }));
         assert_eq!(sanitize_wire_parse_error(&err), "event exceeds maximum 64 KiB wire limit (65537 bytes)");
+        assert_eq!(
+            sanitize_wire_parse_error(&ProtocolError::BootstrapTooLarge {
+                size: opendyv_protocol::MAX_BOOTSTRAP_BYTES + 1,
+            }),
+            format!(
+                "bootstrap session payload exceeds 8 MiB limit ({} bytes)",
+                opendyv_protocol::MAX_BOOTSTRAP_BYTES + 1
+            )
+        );
+        assert_eq!(
+            sanitize_wire_parse_error(&ProtocolError::OfferTooLarge { size: opendyv_protocol::MAX_OFFER_BYTES + 1 }),
+            format!("offer payload exceeds 10 MiB limit ({} bytes)", opendyv_protocol::MAX_OFFER_BYTES + 1)
+        );
     }
 
     struct MockRemoteTrack {

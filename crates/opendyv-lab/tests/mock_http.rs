@@ -319,24 +319,72 @@ async fn client_refuses_an_oversized_bootstrap_before_sending() {
     let server = start().await;
     let bootstrap =
         SkydiveAppBootstrap { context: Some("x".repeat(MAX_BOOTSTRAP_BYTES)), ..SkydiveAppBootstrap::default() };
+    let expected_size = serde_json::to_vec(&bootstrap).unwrap().len();
+    assert!(expected_size > MAX_BOOTSTRAP_BYTES);
 
     let err = signaling(&server).exchange_offer(&creds(), bootstrap, OFFER_SDP.into()).await.unwrap_err();
 
-    assert!(matches!(err, TransceiverError::Protocol(ProtocolError::OfferTooLarge { .. })), "{err}");
+    assert!(
+        matches!(err, TransceiverError::Protocol(ProtocolError::BootstrapTooLarge { size }) if size == expected_size),
+        "{err}"
+    );
+    let shown = err.to_string();
+    assert!(shown.contains("8 MiB"), "{shown}");
+    assert!(!shown.contains("10 MiB"), "{shown}");
     assert!(server.requests().is_empty());
 }
 
 #[tokio::test]
 async fn client_refuses_an_oversized_offer_before_sending() {
     let server = start().await;
+    let sdp = "x".repeat(MAX_OFFER_BYTES);
+    let expected_size = serde_json::to_vec(&opendyv_protocol::OfferRequest {
+        session: SkydiveAppBootstrap::default(),
+        transport: opendyv_protocol::OfferTransport::offer(sdp.clone()),
+    })
+    .unwrap()
+    .len();
+    assert!(expected_size > MAX_OFFER_BYTES);
 
-    let err = signaling(&server)
-        .exchange_offer(&creds(), SkydiveAppBootstrap::default(), "x".repeat(MAX_OFFER_BYTES))
-        .await
-        .unwrap_err();
+    let err = signaling(&server).exchange_offer(&creds(), SkydiveAppBootstrap::default(), sdp).await.unwrap_err();
 
-    assert!(matches!(err, TransceiverError::Protocol(ProtocolError::OfferTooLarge { .. })), "{err}");
+    assert!(
+        matches!(err, TransceiverError::Protocol(ProtocolError::OfferTooLarge { size }) if size == expected_size),
+        "{err}"
+    );
+    let shown = err.to_string();
+    assert!(shown.contains("10 MiB"), "{shown}");
+    assert!(!shown.contains("8 MiB"), "{shown}");
     assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn client_sends_exact_bootstrap_and_offer_limits_to_signaling() {
+    let server = start().await;
+    let empty_context_overhead =
+        serde_json::to_vec(&SkydiveAppBootstrap { context: Some(String::new()), ..SkydiveAppBootstrap::default() })
+            .unwrap()
+            .len();
+    let bootstrap = SkydiveAppBootstrap {
+        context: Some("a".repeat(MAX_BOOTSTRAP_BYTES - empty_context_overhead)),
+        ..SkydiveAppBootstrap::default()
+    };
+    assert_eq!(serde_json::to_vec(&bootstrap).unwrap().len(), MAX_BOOTSTRAP_BYTES);
+
+    let empty_sdp_offer_len = serde_json::to_vec(&opendyv_protocol::OfferRequest {
+        session: bootstrap.clone(),
+        transport: opendyv_protocol::OfferTransport::offer(String::new()),
+    })
+    .unwrap()
+    .len();
+    let sdp = "b".repeat(MAX_OFFER_BYTES - empty_sdp_offer_len);
+
+    let resp = signaling(&server).exchange_offer(&creds(), bootstrap, sdp).await.unwrap();
+
+    assert_eq!(resp.answer.session.id, server.session_id());
+    let requests = server.requests_to(SIGNALING_PATH);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body_len, Some(MAX_OFFER_BYTES));
 }
 
 #[tokio::test]
