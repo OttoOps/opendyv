@@ -1347,6 +1347,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_task_fails_when_the_context_file_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("standing.txt");
+        let (mut client, input) = duplex(4096);
+        let (output, response) = duplex(4096);
+        let mut lines = BufReader::new(response).lines();
+        let opts = options(&["--context-file", missing.to_str().unwrap()]);
+        let run = serve(opts, BufReader::new(input), output, |opts, hooks, shutdown, _| {
+            let creds = Credentials { access_token: SECRET.into(), account_id: None, source: AuthSource::EnvVar };
+            run_with_hooks(opts, async { Ok(creds) }, Some(hooks), shutdown)
+        });
+        let drive = async {
+            let init =
+                json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}});
+            send(&mut client, init).await;
+            read(&mut lines).await;
+            send(&mut client, json!({"method":"notifications/initialized"})).await;
+            let call = json!({"name":"skydive_task","arguments":{"prompt":"inspect","timeout_secs":60}});
+            send(&mut client, json!({"id":"task","method":"tools/call","params":call})).await;
+            let message = read(&mut lines).await;
+            drop(client);
+            message["result"].clone()
+        };
+        let (served, result) = timeout(Duration::from_secs(30), async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["structuredContent"]["outcome"], "error", "{result}");
+        let error = result["structuredContent"]["error"].as_str().unwrap();
+        assert!(error.starts_with("cannot read --context-file "), "{error}");
+    }
+
     #[test]
     fn context_file_is_opt_in_and_only_for_mcp() {
         assert_eq!(options(&[]).context_file, None);

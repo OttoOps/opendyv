@@ -6251,6 +6251,15 @@ async fn run_authenticated(
 ) -> Result<()> {
     info!(auth_source = ?creds.source, has_account_id = creds.account_id.is_some(), "Authenticated ({creds})");
 
+    let context = match opts.context_file.take() {
+        Some(path) => tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            text = read_context_file(path) => Some(text?),
+        },
+        None => None,
+    };
+
     let target = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(()),
@@ -6266,13 +6275,15 @@ async fn run_authenticated(
         );
         if ghost.attached.is_some() {
             ensure!(ghost.launch.is_empty(), "an attached ghost desktop launches its own applications");
-            run_on_desktop(opts, creds, target, hooks, shutdown, Some((None, ghost)), &mut recording, end).await?;
+            let ghost = Some((None, ghost));
+            run_on_desktop(opts, creds, target, context, hooks, shutdown, ghost, &mut recording, end).await?;
         } else {
             let cow_home = ghost.cow_home;
             let mut desktop = SessionGhost::start(ghost.size, opts.dry_run, cow_home).await?;
             let ghost = Some((Some(&mut desktop), ghost));
             let result =
-                run_on_desktop(opts, creds, target, hooks, shutdown.as_mut(), ghost, &mut recording, end).await;
+                run_on_desktop(opts, creds, target, context, hooks, shutdown.as_mut(), ghost, &mut recording, end)
+                    .await;
             if cow_home && result.is_ok() && end.recorded() == Some(ShutdownReason::RemoteClose) {
                 ghost_home::review(desktop, creds, shutdown).await?;
             } else {
@@ -6280,7 +6291,7 @@ async fn run_authenticated(
             }
         }
     } else {
-        run_on_desktop(opts, creds, target, hooks, shutdown, None, &mut recording, end).await?;
+        run_on_desktop(opts, creds, target, context, hooks, shutdown, None, &mut recording, end).await?;
     }
     if let Some(trace) = recording {
         let draft = trace.draft()?;
@@ -6428,11 +6439,29 @@ fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Resu
     }
 }
 
+/// Reads `--context-file` on a thread of its own, so a read that stalls holds up neither the
+/// caller nor the runtime's shutdown. Only a regular file is read: opening a FIFO with no writer
+/// would never return.
+async fn read_context_file(path: std::path::PathBuf) -> Result<String> {
+    let (done, read) = tokio::sync::oneshot::channel();
+    let name = path.display().to_string();
+    std::thread::Builder::new().name("opendyv-context-file".into()).spawn(move || {
+        let text = match std::fs::metadata(&path) {
+            Ok(file) if !file.is_file() => Err(std::io::Error::other("not a regular file")),
+            Ok(_) => std::fs::read_to_string(&path),
+            Err(err) => Err(err),
+        };
+        let _ = done.send(text);
+    })?;
+    read.await?.with_context(|| format!("cannot read --context-file {name}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_on_desktop(
     opts: RunOptions,
     creds: &Credentials,
     target: ResolvedTarget,
+    context: Option<String>,
     hooks: Option<SessionHooks>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
     ghost: Option<(Option<&mut SessionGhost>, GhostOptions)>,
@@ -6580,12 +6609,6 @@ async fn run_on_desktop(
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
     }
-    let context = match &opts.context_file {
-        Some(path) => Some(
-            std::fs::read_to_string(path).with_context(|| format!("cannot read --context-file {}", path.display()))?,
-        ),
-        None => None,
-    };
     let cfg = SessionConfig {
         signaling_url: target.signaling_url,
         peer,
@@ -7865,6 +7888,21 @@ pub(crate) mod tests {
 
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn context_file_is_read_only_from_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("standing.txt");
+        std::fs::write(&file, "Use Ctrl+Alt+T.\n").unwrap();
+        assert_eq!(read_context_file(file).await.unwrap(), "Use Ctrl+Alt+T.\n");
+
+        let refused = format!("{:#}", read_context_file(dir.path().into()).await.unwrap_err());
+        assert!(refused.starts_with("cannot read --context-file "), "{refused}");
+        assert!(refused.ends_with("not a regular file"), "{refused}");
+
+        let missing = format!("{:#}", read_context_file(dir.path().join("none.txt")).await.unwrap_err());
+        assert!(missing.starts_with("cannot read --context-file "), "{missing}");
     }
 
     #[tokio::test]
