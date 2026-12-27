@@ -109,6 +109,8 @@ pub struct RunOptions {
     pub ice_servers: Option<Vec<String>>,
     /// Only `opendyv mcp` sets it: end a task as `idle` this long after its last activity.
     pub idle_finish: Option<Duration>,
+    /// Only `opendyv mcp` sets it: a file whose text is sent as each session's `context`.
+    pub context_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -6578,10 +6580,17 @@ async fn run_on_desktop(
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
     }
+    let context = match &opts.context_file {
+        Some(path) => Some(
+            std::fs::read_to_string(path).with_context(|| format!("cannot read --context-file {}", path.display()))?,
+        ),
+        None => None,
+    };
     let cfg = SessionConfig {
         signaling_url: target.signaling_url,
         peer,
         model: target.model,
+        context,
         reasoning_effort: opts.reasoning_effort,
         enable_audio: !opts.no_audio,
         enable_ink: true,

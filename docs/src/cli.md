@@ -1057,6 +1057,11 @@ playback, or `--no-audio` to keep them off. The flags conflict.
 Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
 only) to end a task once Skydive has gone quiet. Details follow the tool list.
 
+Pass `--context-file <FILE>` (`mcp` only) to give every task standing
+instructions. The server reads the file when each task starts and sends its
+text as the session's context, apart from the task's prompt. A file that can't
+be read fails the task.
+
 On Linux, register with `--ghost` to start a private desktop for each task.
 Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.

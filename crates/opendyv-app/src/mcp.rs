@@ -1348,6 +1348,19 @@ mod tests {
     }
 
     #[test]
+    fn context_file_is_opt_in_and_only_for_mcp() {
+        assert_eq!(options(&[]).context_file, None);
+        assert_eq!(
+            options(&["--context-file", "standing.txt"]).context_file,
+            Some(std::path::PathBuf::from("standing.txt"))
+        );
+        assert!(Cli::try_parse_from(["opendyv", "mcp", "--context-file"]).is_err());
+        for command in ["run", "gui"] {
+            assert!(Cli::try_parse_from(["opendyv", command, "--context-file", "standing.txt", "hello"]).is_err());
+        }
+    }
+
+    #[test]
     fn idle_finish_is_opt_in_positive_and_only_for_mcp() {
         assert_eq!(options(&[]).idle_finish, None);
         assert_eq!(options(&["--idle-finish", "180"]).idle_finish, Some(Duration::from_secs(180)));
