@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.0](https://github.com/OttoOps/opendyv/compare/v0.45.0...v0.46.0) - 2026-12-27
+
+### Added
+
+- *(mcp)* return the text Skydive writes with ink commands
+
+### Fixed
+
+- *(mcp)* return only the ink text that is drawn
+- *(mcp)* redact ink_text after cleaning it
+- *(mcp)* drop escape sequences from ink_text
+- *(mcp)* keep whitespace in ink_text
+- keep X11 App Lens bounds consistent
+
 ## [0.45.0](https://github.com/OttoOps/opendyv/compare/v0.44.0...v0.45.0) - 2026-12-23
 
 ### Added
