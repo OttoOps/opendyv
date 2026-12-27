@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0](https://github.com/OttoOps/opendyv/compare/v0.46.0...v0.47.0) - 2026-12-27
+
+### Added
+
+- *(mcp)* add --context-file to opendyv mcp
+
+### Fixed
+
+- *(mcp)* read --context-file off the polling task, before the session
+
 ## [0.46.0](https://github.com/OttoOps/opendyv/compare/v0.45.0...v0.46.0) - 2026-12-27
 
 ### Added
