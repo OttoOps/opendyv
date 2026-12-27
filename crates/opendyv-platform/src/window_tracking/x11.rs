@@ -147,6 +147,17 @@ impl X11WindowReader {
         let frames: Vec<Window> = candidates.iter().filter(|c| is_frame(c)).map(|c| c.id).collect();
         let mut nested = self.find_clients(conn, &frames)?.into_iter();
         let mut requests = Vec::new();
+        let mut top_levels: Vec<TopLevel> = candidates
+            .iter()
+            .map(|candidate| TopLevel {
+                id: candidate.id,
+                viewable: candidate.viewable,
+                override_redirect: candidate.override_redirect,
+                shared: false,
+                outer: candidate.outer,
+                clients: Vec::new(),
+            })
+            .collect();
         for (top_level, candidate) in candidates.iter().enumerate() {
             let clients = if is_frame(candidate) { nested.next().unwrap_or_default() } else { Vec::new() };
             if clients.is_empty() {
@@ -154,23 +165,14 @@ impl X11WindowReader {
                     requests.push(self.request_client(conn, top_level, candidate.id, ClientPlacement::TopLevel)?);
                 }
             } else {
-                let placement =
-                    if clients.len() == 1 { ClientPlacement::SoleNested } else { ClientPlacement::SharedNested };
+                let shared = clients.len() > 1;
+                top_levels[top_level].shared = shared;
+                let placement = if shared { ClientPlacement::SharedNested } else { ClientPlacement::SoleNested };
                 for window in clients {
                     requests.push(self.request_client(conn, top_level, window, placement)?);
                 }
             }
         }
-        let mut top_levels: Vec<TopLevel> = candidates
-            .iter()
-            .map(|candidate| TopLevel {
-                id: candidate.id,
-                viewable: candidate.viewable,
-                override_redirect: candidate.override_redirect,
-                outer: candidate.outer,
-                clients: Vec::new(),
-            })
-            .collect();
         let clients: Vec<_> = requests
             .into_iter()
             .map(|request| {
@@ -608,6 +610,7 @@ struct TopLevel {
     id: Window,
     viewable: bool,
     override_redirect: bool,
+    shared: bool,
     outer: WindowRect,
     clients: Vec<Client>,
 }
@@ -639,13 +642,14 @@ struct ClientProps {
 fn assemble(root: &RootState, top_levels: &[TopLevel], displays: &[DisplayInfo], taken_at: Instant) -> WindowQuery {
     let mut windows = Vec::new();
     for top_level in top_levels {
-        let sole = top_level.clients.len() == 1;
+        let sole = !top_level.shared && top_level.clients.len() == 1;
         for client in &top_level.clients {
             let props = &client.props;
             // A sole client reparented into a WM frame is clipped to that frame by X11, and
             // `top_level.outer` already covers its decorations from one atomic GetGeometry reply.
             // Unioning a separate client read with the frame would span both positions across a
-            // move or resize.
+            // move or resize, and a shared frame whose sibling vanished must not widen the
+            // survivor to the container's bounds.
             let bounds = if sole && client.id != top_level.id && !top_level.outer.is_empty() {
                 top_level.outer
             } else {
@@ -686,7 +690,7 @@ fn assemble(root: &RootState, top_levels: &[TopLevel], displays: &[DisplayInfo],
             .iter()
             .flat_map(|top_level| top_level.clients.iter().map(move |client| (top_level, client)))
             .position(|(top_level, client)| {
-                client.id == active || (top_level.id == active && top_level.clients.len() == 1)
+                client.id == active || (top_level.id == active && !top_level.shared && top_level.clients.len() == 1)
             })
     });
     let focus_known = root.tracks_focus && !matches!(focus, Some(None));
@@ -963,7 +967,8 @@ mod tests {
     }
 
     fn top_level(id: Window, viewable: bool, outer: WindowRect, clients: Vec<Client>) -> TopLevel {
-        TopLevel { id, viewable, override_redirect: false, outer, clients }
+        let shared = clients.len() > 1;
+        TopLevel { id, viewable, override_redirect: false, shared, outer, clients }
     }
 
     fn named(class: &str, desktop: Option<u32>) -> ClientProps {
@@ -1350,6 +1355,24 @@ mod tests {
         );
         let query = assemble(&root(Some(0x804)), &[unreparented], &displays, Instant::now());
         assert_eq!(query.windows[0].bounds, pos1.with_frame_extents(extents));
+
+        // Shared frame whose sibling vanished during the read must not widen the survivor to the
+        // container's outer rectangle, mark a hidden tab visible, or assign frame focus.
+        let shared_outer = WindowRect::new(0, 600, 800, 400);
+        let survivor_rect = WindowRect::new(0, 620, 400, 380);
+        let shared_survivor = TopLevel {
+            shared: true,
+            ..top_level(
+                0x805,
+                true,
+                shared_outer,
+                vec![Client { viewable: false, ..client(0xa05, survivor_rect, named("Survivor", Some(0))) }],
+            )
+        };
+        let query = assemble(&root(Some(0x805)), &[shared_survivor], &displays, Instant::now());
+        assert_eq!(query.windows[0].bounds, survivor_rect);
+        assert!(!query.windows[0].is_visible);
+        assert!(!query.focus_known && !query.windows[0].is_focused);
     }
 
     #[test]
@@ -1417,20 +1440,23 @@ mod tests {
         assert_eq!(query.windows.len(), 1);
         assert_eq!(query.windows[0].bounds, decorated_frame);
 
-        // Two-client frame where one client vanishes before request_client: even though the
-        // surviving client's geometry read returns pos2, assemble still keeps the frame's pos1
-        // instead of unioning pos1 and pos2.
+        // Two-client shared frame where one client vanishes before request_client: the frame
+        // remains marked shared so the surviving client keeps its own bounds instead of widening
+        // to the full container frame.
+        let shared_outer = WindowRect::new(0, 600, 800, 400);
+        let left = WindowRect::new(0, 620, 400, 380);
+        let right = WindowRect::new(400, 620, 400, 380);
         let (query, client_geom_queries) = test_support::read_mock_windows(
             &displays,
             &[test_support::MockFrame {
                 id: 0x803,
-                outer: pos1,
+                outer: shared_outer,
                 viewable: true,
                 override_redirect: false,
                 clients: vec![
                     test_support::MockClient {
                         id: 0xa04,
-                        rect: pos2,
+                        rect: left,
                         wm_class: "Survivor",
                         wm_instance: "survivor",
                         title: "Survivor",
@@ -1439,7 +1465,7 @@ mod tests {
                     },
                     test_support::MockClient {
                         id: 0xa05,
-                        rect: pos1,
+                        rect: right,
                         wm_class: "Closing",
                         wm_instance: "closing",
                         title: "Closing",
@@ -1452,17 +1478,15 @@ mod tests {
         assert!(client_geom_queries > 0, "multi-client frames query per-client geometry");
         assert_eq!(query.windows.len(), 1);
         assert_eq!(query.windows[0].id, WindowId(0xa04));
-        assert_eq!(query.windows[0].bounds, pos1);
-        assert_ne!(query.windows[0].bounds, union);
+        assert_eq!(query.windows[0].bounds, left);
+        assert_ne!(query.windows[0].bounds, shared_outer);
 
         // Multi-client frame where both clients survive keeps each client's own bounds.
-        let left = WindowRect::new(0, 620, 400, 380);
-        let right = WindowRect::new(400, 620, 400, 380);
         let (query, _) = test_support::read_mock_windows(
             &displays,
             &[test_support::MockFrame {
                 id: 0x804,
-                outer: WindowRect::new(0, 600, 800, 400),
+                outer: shared_outer,
                 viewable: true,
                 override_redirect: false,
                 clients: vec![
