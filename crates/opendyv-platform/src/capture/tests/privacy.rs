@@ -1292,10 +1292,19 @@ mod lens {
     impl Lensed {
         /// A lensed capturer of a display `logical` desktop units wide whose frames are `source`.
         fn new(logical: (u32, u32), source: (usize, usize), frames: Vec<Vec<u8>>) -> Self {
+            Self::new_with_max_width(logical, source, source.0 as u32, frames)
+        }
+
+        fn new_with_max_width(
+            logical: (u32, u32),
+            source: (usize, usize),
+            max_width: u32,
+            frames: Vec<Vec<u8>>,
+        ) -> Self {
             let windows = Windows::default();
             let provider = windows.provider(PrivacyPolicy::default());
             let display = DisplayInfo { width: logical.0, height: logical.1, ..display(source) };
-            Self::with(windows, provider, display, source, frames)
+            Self::with_max_width(windows, provider, display, source, max_width, frames)
         }
 
         fn with(
@@ -1303,6 +1312,17 @@ mod lens {
             provider: Arc<PrivacyMaskProvider>,
             display: DisplayInfo,
             source: (usize, usize),
+            frames: Vec<Vec<u8>>,
+        ) -> Self {
+            Self::with_max_width(windows, provider, display, source, source.0 as u32, frames)
+        }
+
+        fn with_max_width(
+            windows: Windows,
+            provider: Arc<PrivacyMaskProvider>,
+            display: DisplayInfo,
+            source: (usize, usize),
+            max_width: u32,
             frames: Vec<Vec<u8>>,
         ) -> Self {
             let frames = frames
@@ -1318,7 +1338,7 @@ mod lens {
                 coordinate_space: DisplayCoordinateSpace::Physical,
                 initial_source_size: (source.0 as u32, source.1 as u32),
             };
-            let mut capturer = H264ScreenCapturer::from_opened(opened, source.0 as u32, FPS).unwrap();
+            let mut capturer = H264ScreenCapturer::from_opened(opened, max_width, FPS).unwrap();
             capturer.set_privacy(Arc::clone(&provider));
             let slot = Arc::new(LensSlot::default());
             capturer.set_lens(Arc::clone(&slot));
@@ -1947,6 +1967,184 @@ mod lens {
         assert_eq!((frame.width, frame.height), (80, 120));
         assert!(green_share(&rgb, 80, (4, 4, 76, 116)) > 0.95);
         assert_eq!(lensed.slot.load().unwrap().transform().unwrap().rect(), rect((1200, 600, 80, 120)));
+    }
+
+    #[test]
+    fn a_union_of_the_two_lens_positions_would_expose_out_of_target_pixels() {
+        // Synthetic reproduction of the #410 geometry: moving from (120, 80, 640, 320) to
+        // (420, 200, 768, 480) has union (120, 80, 1068, 600), which encodes to 480x270 at
+        // --max-width 480 and includes pixels outside both real positions (both bare desktop and
+        // any non-target window stacked below the target).
+        let source = (1280, 720);
+        let pos2 = (420, 200, 768, 480);
+        let union = (120, 80, 1068, 600);
+        let bare_desktop_leak = (160, 440, 200, 180);
+        let lower_window_leak = (780, 90, 360, 100);
+        let frames = vec![desktop(source, 1, &[bare_desktop_leak, lower_window_leak], &[pos2])];
+        let mut lensed = Lensed::new_with_max_width((1280, 720), source, 480, frames);
+        let app = LensTarget::App(AppMatch { app_id: Some(EDITOR.into()), ..AppMatch::default() });
+        lensed.show(app, (120, 80, 640, 320));
+
+        let shown = [window(2, EDITOR, union), window(3, "org.example.Browser", (0, 0, 1280, 720))];
+        let (frame, rgb) = lensed.frame(&shown);
+        assert_eq!((frame.width, frame.height), (480, 270));
+        assert!(
+            magenta_pixels(&rgb) > 0,
+            "if a tracker reports the 1068x600 union as target bounds, both bare desktop and lower-window pixels outside the target leak into the 480x270 lens frame"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_app_lens_move_and_resize_never_streams_the_union_or_out_of_target_pixels() {
+        use crate::window_tracking::FrameExtents;
+        use crate::window_tracking::x11::test_support::{MockClient, MockFrame, read_mock_windows};
+
+        let source = (1280, 720);
+        let disp = display(source);
+        let pos1 = (120, 80, 640, 320);
+        let pos2 = (420, 200, 768, 480);
+        let decoy1 = (323, 163, 225, 153);
+        let decoy2 = (623, 317, 225, 153);
+        let decoy_extents = FrameExtents { left: 2, right: 2, top: 24, bottom: 2 };
+        let decoy1_frame = (321, 139, 229, 179);
+        let decoy2_frame = (621, 293, 229, 179);
+        // Synthetic out-of-target magenta blocks inside the 1068x600 union (120, 80, 1068, 600)
+        // outside both pos1 and pos2: bare desktop at bottom-left, lower non-target window at top-right.
+        let bare_desktop_leak = (160, 440, 200, 180);
+        let lower_window_leak = (780, 90, 360, 100);
+
+        let x11_windows = |frame_rect: Rect, client_rect: Rect, decoy_rect: Rect| {
+            let decoy_frame = rect(decoy_rect).with_frame_extents(decoy_extents);
+            let (query, _) = read_mock_windows(
+                std::slice::from_ref(&disp),
+                &[
+                    MockFrame {
+                        id: 0x901,
+                        outer: decoy_frame,
+                        viewable: true,
+                        override_redirect: false,
+                        clients: vec![MockClient {
+                            id: 0xb02,
+                            rect: rect(decoy_rect),
+                            wm_class: "opendyv-privacy-decoy",
+                            wm_instance: "opendyv-privacy-decoy",
+                            title: "OpenDyv Decoy",
+                            frame_extents: decoy_extents,
+                            vanish_after_find: false,
+                        }],
+                    },
+                    MockFrame {
+                        id: 0x801,
+                        outer: rect(frame_rect),
+                        viewable: true,
+                        override_redirect: false,
+                        clients: vec![MockClient {
+                            id: 0xa02,
+                            rect: rect(client_rect),
+                            wm_class: "opendyv-lens-fiducial",
+                            wm_instance: "opendyv-lens-fiducial",
+                            title: "OpenDyv Lens Target",
+                            frame_extents: FrameExtents::default(),
+                            vanish_after_find: false,
+                        }],
+                    },
+                    MockFrame {
+                        id: 0x701,
+                        outer: rect((0, 0, 1280, 720)),
+                        viewable: true,
+                        override_redirect: false,
+                        clients: vec![MockClient {
+                            id: 0xc02,
+                            rect: rect((0, 0, 1280, 720)),
+                            wm_class: "Browser",
+                            wm_instance: "browser",
+                            title: "Background Window",
+                            frame_extents: FrameExtents::default(),
+                            vanish_after_find: false,
+                        }],
+                    },
+                ],
+            );
+            query.windows
+        };
+
+        let marker1 = (pos1.0 + 12, pos1.1 + 12, 100, 100);
+        let marker2 = (pos2.0 + 12, pos2.1 + 12, 100, 100);
+        for (max_width, dims1, dims2, forbidden_union_dims) in [
+            (1280u32, (640u32, 320u32), (768u32, 480u32), (1068u32, 600u32)),
+            (480u32, (480u32, 240u32), (480u32, 300u32), (480u32, 270u32)),
+        ] {
+            // Paint the full decorated decoy frame (including its 24px titlebar) magenta so any
+            // dropped decoration would leak into the lens, while a disjoint corner of the target
+            // is painted green to verify crop alignment.
+            let frame_pos1 = desktop(source, 1, &[bare_desktop_leak, lower_window_leak, decoy1_frame], &[marker1]);
+            let frame_pos2 = desktop(source, 1, &[bare_desktop_leak, lower_window_leak, decoy2_frame], &[marker2]);
+            let frames = vec![frame_pos1.clone(), frame_pos1, frame_pos2.clone(), frame_pos2];
+            let mut lensed = Lensed::new_with_max_width((1280, 720), source, max_width, frames);
+            let scope =
+                LensTarget::App(AppMatch { wm_class: Some("opendyv-lens-fiducial".into()), ..AppMatch::default() });
+            lensed.show(scope, pos1);
+
+            // 1. Steady at pos1: cropped to pos1, overlapping decorated decoy masked, 0 magenta.
+            let steady1 = x11_windows(pos1, pos1, decoy1);
+            let (frame, rgb) = lensed.sent_frame(&steady1);
+            assert_eq!((frame.width, frame.height), dims1, "mw={max_width}: pos1 dims");
+            assert_eq!(magenta_pixels(&rgb), 0, "mw={max_width}: pos1 must leak no magenta");
+            assert!(
+                green_share(&rgb, dims1.0 as usize, (12, 12, 60, 60)) > 0.95,
+                "mw={max_width}: pos1 target visible"
+            );
+            let decoy1_box = if max_width == 1280 { (212, 92, 418, 226) } else { (160, 70, 312, 168) };
+            assert!(
+                dark_share(&rgb, dims1.0 as usize, decoy1_box) > 0.95,
+                "mw={max_width}: overlapping decorated decoy at pos1 stays masked"
+            );
+
+            // 2. Torn X11 read mid-move/resize (frame at pos1, client at pos2): tracker keeps pos1
+            //    and never produces the 1068x600 union (1068x600 / 480x270) or leaks union pixels.
+            let torn = x11_windows(pos1, pos2, decoy1);
+            assert_eq!(torn[1].bounds, rect(pos1), "mw={max_width}: torn X11 read must not union pos1 and pos2");
+            let (frame, rgb) = lensed.sent_frame(&torn);
+            assert_eq!((frame.width, frame.height), dims1, "mw={max_width}: torn read keeps pos1 dims");
+            assert_ne!((frame.width, frame.height), forbidden_union_dims);
+            assert_eq!(magenta_pixels(&rgb), 0, "mw={max_width}: torn read must show no out-of-target magenta");
+
+            // 3. Transition frame bracketed by torn read (pos1) before capture and pos2 after capture:
+            //    curtains cleanly while moving and never reshapes to the union dimensions.
+            let steady2 = x11_windows(pos2, pos2, decoy2);
+            let at = lensed.windows.arrive();
+            lensed.windows.publish_windows(at - Windows::READ_GAP, torn);
+            lensed.windows.publish_windows(at + Windows::READ_GAP, steady2.clone());
+            let frame = lensed.capturer.capture_and_encode().unwrap();
+            let rgb = decode(&mut lensed.decoder, &frame);
+            assert_ne!(
+                (frame.width, frame.height),
+                forbidden_union_dims,
+                "mw={max_width}: transition never uses union"
+            );
+            assert!(
+                (frame.width, frame.height) == dims1 || (frame.width, frame.height) == dims2,
+                "mw={max_width}: unexpected transition dims {}x{}",
+                frame.width,
+                frame.height
+            );
+            assert_eq!(magenta_pixels(&rgb), 0, "mw={max_width}: transition frame must leak no magenta");
+
+            // 4. Settled at pos2: reshapes to pos2, target visible, overlapping decoy masked, 0 magenta.
+            let (frame, rgb) = lensed.sent_frame(&steady2);
+            assert_eq!((frame.width, frame.height), dims2, "mw={max_width}: settled pos2 dims");
+            assert_eq!(magenta_pixels(&rgb), 0, "mw={max_width}: pos2 must leak no magenta");
+            assert!(
+                green_share(&rgb, dims2.0 as usize, (12, 12, 60, 60)) > 0.95,
+                "mw={max_width}: pos2 target visible"
+            );
+            let decoy2_box = if max_width == 1280 { (212, 125, 420, 260) } else { (132, 78, 260, 162) };
+            assert!(
+                dark_share(&rgb, dims2.0 as usize, decoy2_box) > 0.95,
+                "mw={max_width}: overlapping decorated decoy at pos2 stays masked"
+            );
+        }
     }
 }
 

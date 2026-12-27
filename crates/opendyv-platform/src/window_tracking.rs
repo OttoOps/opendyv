@@ -182,22 +182,6 @@ impl WindowRect {
             .map(|(id, _)| id)
     }
 
-    #[cfg(target_os = "linux")]
-    fn union(&self, other: &WindowRect) -> WindowRect {
-        if self.is_empty() {
-            return *other;
-        }
-        if other.is_empty() {
-            return *self;
-        }
-        Self::from_edges(
-            self.left().min(other.left()),
-            self.top().min(other.top()),
-            self.right().max(other.right()),
-            self.bottom().max(other.bottom()),
-        )
-    }
-
     fn left(&self) -> i64 {
         i64::from(self.x)
     }

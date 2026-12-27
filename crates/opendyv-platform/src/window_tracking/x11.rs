@@ -151,11 +151,13 @@ impl X11WindowReader {
             let clients = if is_frame(candidate) { nested.next().unwrap_or_default() } else { Vec::new() };
             if clients.is_empty() {
                 if candidate.viewable || (!candidate.override_redirect && managed_state(candidate.wm_state)) {
-                    requests.push(self.request_client(conn, top_level, candidate.id, false)?);
+                    requests.push(self.request_client(conn, top_level, candidate.id, ClientPlacement::TopLevel)?);
                 }
             } else {
+                let placement =
+                    if clients.len() == 1 { ClientPlacement::SoleNested } else { ClientPlacement::SharedNested };
                 for window in clients {
-                    requests.push(self.request_client(conn, top_level, window, true)?);
+                    requests.push(self.request_client(conn, top_level, window, placement)?);
                 }
             }
         }
@@ -338,19 +340,25 @@ impl X11WindowReader {
         conn: &'c C,
         top_level: usize,
         window: Window,
-        nested: bool,
+        placement: ClientPlacement,
     ) -> Result<ClientCookies<'c, C>, String> {
         let atoms = &self.atoms;
-        let nested = if nested {
-            Some(NestedCookies {
+        let nested = match placement {
+            ClientPlacement::TopLevel => None,
+            ClientPlacement::SoleNested => Some(NestedCookies {
                 attributes: xproto::get_window_attributes(conn, window).map_err(sent("GetWindowAttributes"))?,
-                geometry: xproto::get_geometry(conn, window).map_err(sent("GetGeometry"))?,
-                origin: xproto::translate_coordinates(conn, window, self.root, 0, 0)
-                    .map_err(sent("TranslateCoordinates"))?,
+                placement: None,
                 state: property(conn, window, atoms.WM_STATE, atoms.WM_STATE, 2)?,
-            })
-        } else {
-            None
+            }),
+            ClientPlacement::SharedNested => Some(NestedCookies {
+                attributes: xproto::get_window_attributes(conn, window).map_err(sent("GetWindowAttributes"))?,
+                placement: Some((
+                    xproto::get_geometry(conn, window).map_err(sent("GetGeometry"))?,
+                    xproto::translate_coordinates(conn, window, self.root, 0, 0)
+                        .map_err(sent("TranslateCoordinates"))?,
+                )),
+                state: property(conn, window, atoms.WM_STATE, atoms.WM_STATE, 2)?,
+            }),
         };
         let properties = [
             property(conn, window, AtomEnum::WM_CLASS, AtomEnum::ANY, 256)?,
@@ -375,27 +383,38 @@ impl X11WindowReader {
         let window = request.window;
         let nested = request.nested.map(|nested| {
             let attributes = optional(nested.attributes, "GetWindowAttributes");
-            let geometry = optional(nested.geometry, "GetGeometry");
-            let origin = optional(nested.origin, "TranslateCoordinates");
-            (attributes, geometry, origin, optional(nested.state, "GetProperty"))
+            let placement = nested.placement.map(|(geometry, origin)| {
+                (optional(geometry, "GetGeometry"), optional(origin, "TranslateCoordinates"))
+            });
+            (attributes, placement, optional(nested.state, "GetProperty"))
         });
         let replies: Vec<_> = request.properties.into_iter().map(|cookie| optional(cookie, "GetProperty")).collect();
         let place = match nested {
             None => Some((top_level.outer, top_level.viewable, top_level.wm_state)),
-            Some((attributes, geometry, origin, state)) => match (attributes?, geometry?, origin?, state?) {
-                (Some(attributes), Some(geometry), Some(origin), Some(state)) => {
-                    let border = i32::from(geometry.border_width);
-                    let rect = outer_rect(
-                        i32::from(origin.dst_x) - border,
-                        i32::from(origin.dst_y) - border,
-                        geometry.width,
-                        geometry.height,
-                        geometry.border_width,
-                    );
-                    Some((rect, attributes.map_state == MapState::VIEWABLE, first_u32(&state)))
+            Some((attributes, placement, state)) => {
+                let rect = match placement {
+                    None => Some(top_level.outer),
+                    Some((geometry, origin)) => match (geometry?, origin?) {
+                        (Some(geometry), Some(origin)) => {
+                            let border = i32::from(geometry.border_width);
+                            Some(outer_rect(
+                                i32::from(origin.dst_x) - border,
+                                i32::from(origin.dst_y) - border,
+                                geometry.width,
+                                geometry.height,
+                                geometry.border_width,
+                            ))
+                        }
+                        _ => None,
+                    },
+                };
+                match (attributes?, rect, state?) {
+                    (Some(attributes), Some(rect), Some(state)) => {
+                        Some((rect, attributes.map_state == MapState::VIEWABLE, first_u32(&state)))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
         };
         let replies = replies.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().collect::<Option<Vec<_>>>();
         let (
@@ -427,6 +446,13 @@ impl X11WindowReader {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClientPlacement {
+    TopLevel,
+    SoleNested,
+    SharedNested,
+}
+
 struct ClientCookies<'c, C: RequestConnection> {
     top_level: usize,
     window: Window,
@@ -436,8 +462,7 @@ struct ClientCookies<'c, C: RequestConnection> {
 
 struct NestedCookies<'c, C: RequestConnection> {
     attributes: Cookie<'c, C, GetWindowAttributesReply>,
-    geometry: Cookie<'c, C, GetGeometryReply>,
-    origin: Cookie<'c, C, TranslateCoordinatesReply>,
+    placement: Option<(Cookie<'c, C, GetGeometryReply>, Cookie<'c, C, TranslateCoordinatesReply>)>,
     state: Cookie<'c, C, GetPropertyReply>,
 }
 
@@ -617,10 +642,15 @@ fn assemble(root: &RootState, top_levels: &[TopLevel], displays: &[DisplayInfo],
         let sole = top_level.clients.len() == 1;
         for client in &top_level.clients {
             let props = &client.props;
-            let mut bounds = client.rect.with_frame_extents(props.frame_extents);
-            if sole {
-                bounds = bounds.union(&top_level.outer);
-            }
+            // A sole client reparented into a WM frame is clipped to that frame by X11, and
+            // `top_level.outer` already covers its decorations from one atomic GetGeometry reply.
+            // Unioning a separate client read with the frame would span both positions across a
+            // move or resize.
+            let bounds = if sole && client.id != top_level.id && !top_level.outer.is_empty() {
+                top_level.outer
+            } else {
+                client.rect.with_frame_extents(props.frame_extents)
+            };
             let is_visible = if sole { top_level.viewable } else { client.viewable };
             let mut window = WindowInfo {
                 id: WindowId(u64::from(client.id)),
@@ -1221,7 +1251,7 @@ mod tests {
             outer: WindowRect::new(0, 0, 10, 10),
             wm_state: None,
         };
-        let request = reader.request_client(&conn, 0, candidate.id, false).unwrap();
+        let request = reader.request_client(&conn, 0, candidate.id, ClientPlacement::TopLevel).unwrap();
         let error = reader.collect_client(request, &candidate).unwrap_err();
         assert!(error.contains("GetProperty"), "{error}");
         xproto::intern_atom(&conn, false, b"SYNC").unwrap().reply().unwrap();
@@ -1263,5 +1293,545 @@ mod tests {
         assert!(
             matches!(unreachable.capability(), WindowTrackingCapability::Unavailable { reason } if reason.contains("X11"))
         );
+    }
+
+    #[test]
+    fn moving_reparented_window_never_unions_frame_and_client_positions() {
+        let displays = [DisplayInfo {
+            id: 1,
+            name: "OUT-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+        let pos1 = WindowRect::new(120, 80, 640, 320);
+        let pos2 = WindowRect::new(420, 200, 768, 480);
+        let union = WindowRect::new(120, 80, 1068, 600);
+
+        // Undecorated reparented target read at pos1 (frame) and pos2 (client), the exact #410 positions.
+        let moved_undecorated = top_level(0x801, true, pos1, vec![client(0xa02, pos2, named("LensTarget", Some(0)))]);
+        let query = assemble(&root(Some(0xa02)), &[moved_undecorated], &displays, Instant::now());
+        assert_eq!(query.windows[0].bounds, pos1);
+        assert_ne!(query.windows[0].bounds, union);
+
+        // Decorated reparented window moving between frame and client reads keeps its decorated frame.
+        let extents = FrameExtents { left: 2, right: 3, top: 28, bottom: 4 };
+        let frame1 = pos1.with_frame_extents(extents);
+        let moved_decorated = top_level(
+            0x802,
+            true,
+            frame1,
+            vec![client(0xa03, pos2, ClientProps { frame_extents: extents, ..named("Decorated", Some(0)) })],
+        );
+        let query = assemble(&root(Some(0xa03)), &[moved_decorated], &displays, Instant::now());
+        assert_eq!(query.windows[0].bounds, frame1);
+        assert_ne!(query.windows[0].bounds, frame1.hull(&pos2.with_frame_extents(extents)));
+
+        // Non-EWMH reparenting WM without _NET_FRAME_EXTENTS still keeps the full decorated frame.
+        let non_ewmh_frame = WindowRect::new(100, 50, 645, 520);
+        let non_ewmh = top_level(
+            0x803,
+            true,
+            non_ewmh_frame,
+            vec![client(0xa04, WindowRect::new(102, 78, 640, 480), named("TwmClient", Some(0)))],
+        );
+        let query = assemble(&root(Some(0xa04)), &[non_ewmh], &displays, Instant::now());
+        assert_eq!(query.windows[0].bounds, non_ewmh_frame);
+
+        // Unreparented top-level window still grows by _NET_FRAME_EXTENTS.
+        let unreparented = top_level(
+            0x804,
+            true,
+            pos1,
+            vec![client(0x804, pos1, ClientProps { frame_extents: extents, ..named("Unreparented", Some(0)) })],
+        );
+        let query = assemble(&root(Some(0x804)), &[unreparented], &displays, Instant::now());
+        assert_eq!(query.windows[0].bounds, pos1.with_frame_extents(extents));
+    }
+
+    #[test]
+    fn reader_keeps_reparented_frame_bounds_consistent_across_wire_move_and_resize() {
+        let displays = [DisplayInfo {
+            id: 1,
+            name: "OUT-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        }];
+        let pos1 = WindowRect::new(120, 80, 640, 320);
+        let pos2 = WindowRect::new(420, 200, 768, 480);
+        let union = WindowRect::new(120, 80, 1068, 600);
+        let extents = FrameExtents { left: 2, right: 3, top: 28, bottom: 4 };
+
+        // Sole reparented client: frame at pos1, client already moved & resized to pos2.
+        let (query, client_geom_queries) = test_support::read_mock_windows(
+            &displays,
+            &[test_support::MockFrame {
+                id: 0x801,
+                outer: pos1,
+                viewable: true,
+                override_redirect: false,
+                clients: vec![test_support::MockClient {
+                    id: 0xa02,
+                    rect: pos2,
+                    wm_class: "opendyv-lens-fiducial",
+                    wm_instance: "opendyv-lens-fiducial",
+                    title: "OpenDyv Lens Target",
+                    frame_extents: FrameExtents::default(),
+                    vanish_after_find: false,
+                }],
+            }],
+        );
+        assert_eq!(client_geom_queries, 0, "sole reparented clients reuse the frame's atomic GetGeometry");
+        assert_eq!(query.windows.len(), 1);
+        assert_eq!(query.windows[0].id, WindowId(0xa02));
+        assert_eq!(query.windows[0].bounds, pos1);
+        assert_ne!(query.windows[0].bounds, union);
+
+        // Decorated reparented client preserves frame decorations.
+        let decorated_frame = pos1.with_frame_extents(extents);
+        let (query, _) = test_support::read_mock_windows(
+            &displays,
+            &[test_support::MockFrame {
+                id: 0x802,
+                outer: decorated_frame,
+                viewable: true,
+                override_redirect: false,
+                clients: vec![test_support::MockClient {
+                    id: 0xa03,
+                    rect: pos1,
+                    wm_class: "Decorated",
+                    wm_instance: "decorated",
+                    title: "Decorated Window",
+                    frame_extents: extents,
+                    vanish_after_find: false,
+                }],
+            }],
+        );
+        assert_eq!(query.windows.len(), 1);
+        assert_eq!(query.windows[0].bounds, decorated_frame);
+
+        // Two-client frame where one client vanishes before request_client: even though the
+        // surviving client's geometry read returns pos2, assemble still keeps the frame's pos1
+        // instead of unioning pos1 and pos2.
+        let (query, client_geom_queries) = test_support::read_mock_windows(
+            &displays,
+            &[test_support::MockFrame {
+                id: 0x803,
+                outer: pos1,
+                viewable: true,
+                override_redirect: false,
+                clients: vec![
+                    test_support::MockClient {
+                        id: 0xa04,
+                        rect: pos2,
+                        wm_class: "Survivor",
+                        wm_instance: "survivor",
+                        title: "Survivor",
+                        frame_extents: FrameExtents::default(),
+                        vanish_after_find: false,
+                    },
+                    test_support::MockClient {
+                        id: 0xa05,
+                        rect: pos1,
+                        wm_class: "Closing",
+                        wm_instance: "closing",
+                        title: "Closing",
+                        frame_extents: FrameExtents::default(),
+                        vanish_after_find: true,
+                    },
+                ],
+            }],
+        );
+        assert!(client_geom_queries > 0, "multi-client frames query per-client geometry");
+        assert_eq!(query.windows.len(), 1);
+        assert_eq!(query.windows[0].id, WindowId(0xa04));
+        assert_eq!(query.windows[0].bounds, pos1);
+        assert_ne!(query.windows[0].bounds, union);
+
+        // Multi-client frame where both clients survive keeps each client's own bounds.
+        let left = WindowRect::new(0, 620, 400, 380);
+        let right = WindowRect::new(400, 620, 400, 380);
+        let (query, _) = test_support::read_mock_windows(
+            &displays,
+            &[test_support::MockFrame {
+                id: 0x804,
+                outer: WindowRect::new(0, 600, 800, 400),
+                viewable: true,
+                override_redirect: false,
+                clients: vec![
+                    test_support::MockClient {
+                        id: 0xa06,
+                        rect: left,
+                        wm_class: "Left",
+                        wm_instance: "left",
+                        title: "Left",
+                        frame_extents: FrameExtents::default(),
+                        vanish_after_find: false,
+                    },
+                    test_support::MockClient {
+                        id: 0xa07,
+                        rect: right,
+                        wm_class: "Right",
+                        wm_instance: "right",
+                        title: "Right",
+                        frame_extents: FrameExtents::default(),
+                        vanish_after_find: false,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(query.windows.len(), 2);
+        assert_eq!(query.windows[0].bounds, left);
+        assert_eq!(query.windows[1].bounds, right);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use x11rb::protocol::xproto::{self, Atom, AtomEnum, MapState, Window, WindowClass};
+    use x11rb::x11_utils::Serialize;
+
+    use super::{FrameExtents, NORMAL_STATE, X11WindowReader};
+    use crate::display::DisplayInfo;
+    use crate::display::x11::connect_x11_unix_stream;
+    use crate::window_tracking::{WindowQuery, WindowRect};
+
+    const ROOT: Window = 0x100;
+    const WM_OWNER: Window = 0x500;
+
+    #[derive(Clone)]
+    pub(crate) struct MockClient {
+        pub(crate) id: Window,
+        pub(crate) rect: WindowRect,
+        pub(crate) wm_class: &'static str,
+        pub(crate) wm_instance: &'static str,
+        pub(crate) title: &'static str,
+        pub(crate) frame_extents: FrameExtents,
+        pub(crate) vanish_after_find: bool,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct MockFrame {
+        pub(crate) id: Window,
+        pub(crate) outer: WindowRect,
+        pub(crate) viewable: bool,
+        pub(crate) override_redirect: bool,
+        /// Clients inside this frame, listed top-to-bottom. A single client whose `id == frame.id`
+        /// represents an unreparented top-level window.
+        pub(crate) clients: Vec<MockClient>,
+    }
+
+    fn send_reply(stream: &mut UnixStream, mut bytes: Vec<u8>, seq: u16) -> std::io::Result<()> {
+        if bytes.len() < 32 {
+            bytes.resize(32, 0);
+        }
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes[2..4].copy_from_slice(&seq.to_ne_bytes());
+        let extra_words = ((bytes.len() - 32) / 4) as u32;
+        bytes[4..8].copy_from_slice(&extra_words.to_ne_bytes());
+        stream.write_all(&bytes)
+    }
+
+    fn send_bad_window(stream: &mut UnixStream, seq: u16, window: Window, opcode: u8) -> std::io::Result<()> {
+        let mut pkt = [0u8; 32];
+        pkt[0] = 0;
+        pkt[1] = 3; // BadWindow
+        pkt[2..4].copy_from_slice(&seq.to_ne_bytes());
+        pkt[4..8].copy_from_slice(&window.to_ne_bytes());
+        pkt[10] = opcode;
+        stream.write_all(&pkt)
+    }
+
+    fn setup_packet(width: u16, height: u16) -> Vec<u8> {
+        let setup = xproto::Setup {
+            status: 1,
+            protocol_major_version: 11,
+            resource_id_base: 0x0040_0000,
+            resource_id_mask: 0x001f_ffff,
+            maximum_request_length: u16::MAX,
+            vendor: b"mock".to_vec(),
+            roots: vec![xproto::Screen {
+                root: ROOT,
+                width_in_pixels: width,
+                height_in_pixels: height,
+                root_depth: 24,
+                ..xproto::Screen::default()
+            }],
+            ..xproto::Setup::default()
+        };
+        let mut bytes = setup.serialize();
+        let extra_words = ((bytes.len() - 8) / 4) as u16;
+        bytes[6..8].copy_from_slice(&extra_words.to_ne_bytes());
+        bytes
+    }
+
+    /// Runs `X11WindowReader::read` against an in-process mock X11 server serving `frames`
+    /// (top-to-bottom), returning the read `WindowQuery` and how many client-level geometry
+    /// requests (`GetGeometry` / `TranslateCoordinates`) the reader sent.
+    pub(crate) fn read_mock_windows(displays: &[DisplayInfo], frames: &[MockFrame]) -> (WindowQuery, usize) {
+        let root_w = displays.first().map_or(1280, |d| d.width as u16);
+        let root_h = displays.first().map_or(720, |d| d.height as u16);
+        let frames = frames.to_vec();
+        let client_geom_queries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&client_geom_queries);
+        let (client_stream, mut server) = UnixStream::pair().unwrap();
+
+        let handle = thread::spawn(move || {
+            let mut hdr = [0u8; 12];
+            if server.read_exact(&mut hdr).is_err() || server.write_all(&setup_packet(root_w, root_h)).is_err() {
+                return;
+            }
+            let mut atoms: HashMap<Vec<u8>, Atom> = HashMap::new();
+            let mut next_atom: Atom = 0x1000;
+            let mut vanished_seen: HashMap<Window, bool> = HashMap::new();
+            let mut seq = 0u16;
+
+            let atom_of = |atoms: &HashMap<Vec<u8>, Atom>, name: &[u8]| atoms.get(name).copied().unwrap_or(0);
+            let frame_of = |w: Window| frames.iter().find(|f| f.id == w);
+            let client_of =
+                |w: Window| frames.iter().find_map(|f| f.clients.iter().find(|c| c.id == w).map(|c| (f, c)));
+
+            loop {
+                let mut req = [0u8; 4];
+                if server.read_exact(&mut req).is_err() {
+                    return;
+                }
+                let opcode = req[0];
+                let words = u16::from_ne_bytes([req[2], req[3]]) as usize;
+                let mut body = vec![0u8; words.saturating_sub(1) * 4];
+                if !body.is_empty() && server.read_exact(&mut body).is_err() {
+                    return;
+                }
+                seq = seq.wrapping_add(1);
+                let u32_at = |offset: usize| u32::from_ne_bytes(body[offset..offset + 4].try_into().unwrap());
+
+                let res = match opcode {
+                    xproto::INTERN_ATOM_REQUEST => {
+                        let name_len = u16::from_ne_bytes([body[0], body[1]]) as usize;
+                        let name = body[4..4 + name_len].to_vec();
+                        let atom = *atoms.entry(name).or_insert_with(|| {
+                            let id = next_atom;
+                            next_atom += 1;
+                            id
+                        });
+                        send_reply(
+                            &mut server,
+                            xproto::InternAtomReply { sequence: seq, length: 0, atom }.serialize().to_vec(),
+                            seq,
+                        )
+                    }
+                    xproto::GET_SELECTION_OWNER_REQUEST => send_reply(
+                        &mut server,
+                        xproto::GetSelectionOwnerReply { sequence: seq, length: 0, owner: WM_OWNER }
+                            .serialize()
+                            .to_vec(),
+                        seq,
+                    ),
+                    xproto::QUERY_TREE_REQUEST => {
+                        let window = u32_at(0);
+                        let children: Vec<Window> = if window == ROOT {
+                            frames.iter().rev().map(|f| f.id).collect()
+                        } else if let Some(frame) = frame_of(window) {
+                            frame.clients.iter().rev().filter(|c| c.id != frame.id).map(|c| c.id).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        send_reply(
+                            &mut server,
+                            xproto::QueryTreeReply { sequence: seq, length: 0, root: ROOT, parent: ROOT, children }
+                                .serialize(),
+                            seq,
+                        )
+                    }
+                    xproto::GET_WINDOW_ATTRIBUTES_REQUEST => {
+                        let window = u32_at(0);
+                        if vanished_seen.get(&window).copied().unwrap_or(false) {
+                            send_bad_window(&mut server, seq, window, opcode)
+                        } else {
+                            let (viewable, override_redirect) = if let Some(frame) = frame_of(window) {
+                                (frame.viewable, frame.override_redirect)
+                            } else if let Some((frame, _)) = client_of(window) {
+                                (frame.viewable, false)
+                            } else {
+                                (false, false)
+                            };
+                            send_reply(
+                                &mut server,
+                                xproto::GetWindowAttributesReply {
+                                    sequence: seq,
+                                    class: WindowClass::INPUT_OUTPUT,
+                                    map_state: if viewable { MapState::VIEWABLE } else { MapState::UNMAPPED },
+                                    override_redirect,
+                                    ..xproto::GetWindowAttributesReply::default()
+                                }
+                                .serialize()
+                                .to_vec(),
+                                seq,
+                            )
+                        }
+                    }
+                    xproto::GET_GEOMETRY_REQUEST => {
+                        let drawable = u32_at(0);
+                        if vanished_seen.get(&drawable).copied().unwrap_or(false) {
+                            send_bad_window(&mut server, seq, drawable, opcode)
+                        } else {
+                            let (x, y, width, height) = if drawable == ROOT {
+                                (0i16, 0i16, root_w, root_h)
+                            } else if let Some(frame) = frame_of(drawable) {
+                                (
+                                    frame.outer.x as i16,
+                                    frame.outer.y as i16,
+                                    frame.outer.width as u16,
+                                    frame.outer.height as u16,
+                                )
+                            } else if let Some((_, client)) = client_of(drawable) {
+                                counter.fetch_add(1, Ordering::Relaxed);
+                                (0i16, 0i16, client.rect.width as u16, client.rect.height as u16)
+                            } else {
+                                (0, 0, 1, 1)
+                            };
+                            send_reply(
+                                &mut server,
+                                xproto::GetGeometryReply {
+                                    depth: 24,
+                                    sequence: seq,
+                                    length: 0,
+                                    root: ROOT,
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    border_width: 0,
+                                }
+                                .serialize()
+                                .to_vec(),
+                                seq,
+                            )
+                        }
+                    }
+                    xproto::TRANSLATE_COORDINATES_REQUEST => {
+                        let window = u32_at(0);
+                        if vanished_seen.get(&window).copied().unwrap_or(false) {
+                            send_bad_window(&mut server, seq, window, opcode)
+                        } else if let Some((_, client)) = client_of(window) {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            send_reply(
+                                &mut server,
+                                xproto::TranslateCoordinatesReply {
+                                    same_screen: true,
+                                    sequence: seq,
+                                    length: 0,
+                                    child: 0,
+                                    dst_x: client.rect.x as i16,
+                                    dst_y: client.rect.y as i16,
+                                }
+                                .serialize()
+                                .to_vec(),
+                                seq,
+                            )
+                        } else {
+                            send_bad_window(&mut server, seq, window, opcode)
+                        }
+                    }
+                    xproto::GET_PROPERTY_REQUEST => {
+                        let window = u32_at(0);
+                        let prop = u32_at(4);
+                        if vanished_seen.get(&window).copied().unwrap_or(false) {
+                            send_bad_window(&mut server, seq, window, opcode)
+                        } else {
+                            let wm_state = atom_of(&atoms, b"WM_STATE");
+                            let utf8 = atom_of(&atoms, b"UTF8_STRING");
+                            let net_name = atom_of(&atoms, b"_NET_WM_NAME");
+                            let frame_extents = atom_of(&atoms, b"_NET_FRAME_EXTENTS");
+
+                            let reply = if let Some((frame, client)) = client_of(window) {
+                                let is_reparented_frame = frame.id == window && client.id != frame.id;
+                                if is_reparented_frame {
+                                    xproto::GetPropertyReply::default()
+                                } else if prop == wm_state {
+                                    if client.vanish_after_find {
+                                        vanished_seen.insert(window, true);
+                                    }
+                                    let value: Vec<u8> =
+                                        [NORMAL_STATE, 0u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+                                    xproto::GetPropertyReply {
+                                        format: 32,
+                                        type_: wm_state,
+                                        value_len: 2,
+                                        value,
+                                        ..xproto::GetPropertyReply::default()
+                                    }
+                                } else if prop == Atom::from(AtomEnum::WM_CLASS) {
+                                    let value = format!("{}\0{}\0", client.wm_instance, client.wm_class).into_bytes();
+                                    xproto::GetPropertyReply {
+                                        format: 8,
+                                        type_: AtomEnum::STRING.into(),
+                                        value_len: value.len() as u32,
+                                        value,
+                                        ..xproto::GetPropertyReply::default()
+                                    }
+                                } else if prop == net_name {
+                                    let value = client.title.as_bytes().to_vec();
+                                    xproto::GetPropertyReply {
+                                        format: 8,
+                                        type_: utf8,
+                                        value_len: value.len() as u32,
+                                        value,
+                                        ..xproto::GetPropertyReply::default()
+                                    }
+                                } else if prop == frame_extents && client.frame_extents != FrameExtents::default() {
+                                    let e = client.frame_extents;
+                                    let value: Vec<u8> = [e.left, e.right, e.top, e.bottom]
+                                        .into_iter()
+                                        .flat_map(u32::to_ne_bytes)
+                                        .collect();
+                                    xproto::GetPropertyReply {
+                                        format: 32,
+                                        type_: AtomEnum::CARDINAL.into(),
+                                        value_len: 4,
+                                        value,
+                                        ..xproto::GetPropertyReply::default()
+                                    }
+                                } else {
+                                    xproto::GetPropertyReply::default()
+                                }
+                            } else {
+                                xproto::GetPropertyReply::default()
+                            };
+                            send_reply(&mut server, reply.serialize(), seq)
+                        }
+                    }
+                    _ => send_bad_window(&mut server, seq, ROOT, opcode),
+                };
+                if res.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let (conn, _deadline) =
+            connect_x11_unix_stream(client_stream, 0, Instant::now() + Duration::from_secs(2)).unwrap();
+        let reader = X11WindowReader::new(&conn, 0).unwrap();
+        let query = reader.read(&conn, displays).unwrap();
+        drop(conn);
+        handle.join().unwrap();
+        (query, client_geom_queries.load(Ordering::Relaxed))
     }
 }
