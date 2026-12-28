@@ -1064,6 +1064,20 @@ before anything else starts, and a cancellation or the task's `timeout_secs`
 ends a read that stalls. A file that can't be read, or that isn't a regular
 file (a FIFO, a device, a directory), fails the task.
 
+Keep `--context-file` short, around a few KiB of standing instructions, and at
+most `32,768` UTF-8 bytes, or `32 KiB`, against the default live endpoint at
+`https://chatgpt.com/realtime/sd`. In live tests on 2026-12-28 UTC, the server
+accepted up to `32,768` decoded UTF-8 bytes with full start, middle, and end
+marker recall, and rejected `32,769` UTF-8 bytes over the DataChannel before
+`session.created` with `invalid_session` on `session.context`. Multibyte UTF-8
+characters count by encoded byte length, so non-ASCII files reach the cap in
+fewer characters. The client enforces only its `8 MiB` serialized `session`
+limit and `10 MiB` offer limit before connecting. It leaves the `32 KiB`
+context cap to the server so future server increases and alternate signaling
+endpoints stay usable. See
+[Bootstrap context limit](protocol.md#bootstrap-context-limit) for the full
+measurement results and error messages.
+
 On Linux, register with `--ghost` to start a private desktop for each task.
 Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.

@@ -71,6 +71,38 @@ Skydive authenticates via the local Codex CLI / ChatGPT OAuth session:
   }
   ```
 
+### Bootstrap context limit
+
+Before sending the HTTP offer, the client enforces two separate JSON size caps on serialized payloads.
+`MAX_BOOTSTRAP_BYTES` caps the serialized `session` object at `8 MiB`, or `8,388,608` bytes, and returns `ProtocolError::BootstrapTooLarge`.
+`MAX_OFFER_BYTES` caps the full HTTP offer body at `10 MiB`, or `10,485,760` bytes, and returns `ProtocolError::OfferTooLarge`.
+Neither local cap is specific to `session.context`.
+
+On 2026-12-28 UTC, live tests against `https://chatgpt.com/realtime/sd` using `opendyv 0.47.0` with `opendyv mcp --dry-run --audio --no-discovery --no-desktop-overlay --context-file` established a live server limit of `32,768` decoded UTF-8 bytes for `session.context`.
+All runs used synthetic text, local credentials, no injected input, and an isolated environment with no microphone or speaker devices accessible.
+No run hit HTTP `429`.
+
+| Probe | Decoded UTF-8 bytes | Characters | Runs | HTTP signaling | DataChannel and `session.created` | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| Control with `--no-audio` | `0` | `0` | 1 | `400` | Never opened | `invalid_offer` with `"Offer did not have an audio media section."` |
+| Control with `--audio --no-video` | `0` | `0` | 1 | `200` | `session.created` and `input.accepted` | Timed out at 45 s with zero commands and zero `ink` output |
+| ASCII with `--audio --no-video` | `4,096` to `32,768` | `4,096` to `32,768` | 1 each at 4, 8, 16 KiB; 2 at 32 KiB | `200` | `session.created` and `input.accepted` | Accepted with no later error; timed out with zero commands under `--no-video` |
+| Multibyte UTF-8 with `--audio --no-video` | `32,768` | `13,172` to `13,184` | 2 | `200` | `session.created` and `input.accepted` | Accepted with no later error |
+| ASCII with newlines, `--audio --no-video` | `32,768` | `32,768` chars, `34,819` JSON bytes | 1 | `200` | `session.created` and `input.accepted` | Accepted; limit applies to decoded UTF-8 bytes |
+| ASCII prose and repeated `a`, `--audio --no-video` | `32,769` | `32,769` | 3 | `200` | Error before `session.created` | `invalid_session` with `"Invalid value for session.context."` and `param` `"session.context"` |
+| Multibyte UTF-8, `--audio --no-video` | `32,769` | `13,185` | 2 | `200` | Error before `session.created` | `invalid_session` with `"session.context exceeds 32768 UTF-8 bytes."` and `param` `"session.context"` |
+| Larger ASCII, `--audio --no-video` | `65,536` and `1,048,576` | `65,536` and `1,048,576` | 1 each | `200` | Error before `session.created` | `invalid_session` with `"Invalid value for session.context."` and `param` `"session.context"` |
+| Control on blank `1280x720` Xvfb | `0` | `0` | 1 | `200` | `session.created` and `input.accepted` | `ink_text` returned `NONE` |
+| Marker recall on blank `1280x720` Xvfb, ASCII | `4,096` and `32,768` | `4,096` and `32,768` | 1 at 4 KiB; 2 at 32 KiB | `200` | `session.created` and `input.accepted` | Start, middle, and end markers recalled verbatim in all runs |
+| Marker recall on blank `1280x720` Xvfb, multibyte UTF-8 | `32,768` | `13,190` | 1 | `200` | `session.created` and `input.accepted` | Start, middle, and end markers recalled verbatim |
+
+- **Largest accepted size.** The live server accepted up to `32,768` decoded UTF-8 bytes, or `32 KiB`, across repeated ASCII prose runs, repeated multibyte UTF-8 runs, and a newline-containing ASCII run whose JSON-escaped string reached `34,819` bytes.
+- **Smallest rejected size.** The live server rejected `32,769` decoded UTF-8 bytes across repeated ASCII prose runs, a low-token repeated `a` run, and repeated `13,185`-character multibyte UTF-8 runs.
+- **Rejection stage and sanitized errors.** Every oversized payload up to `1 MiB` passed the client's local checks, received HTTP `200 OK` with an SDP answer, and opened the WebRTC DataChannel. The server rejected it over the DataChannel before `session.created` with `code` `"invalid_session"` and `param` `"session.context"`. Inputs above `32,768` characters returned `"Invalid value for session.context."`, while multibyte inputs of at most `32,768` characters above `32,768` UTF-8 bytes returned `"session.context exceeds 32768 UTF-8 bytes."`.
+- **Unit.** The limit counts decoded UTF-8 bytes. Low-token repeated `a` failed at `32,769` bytes, which rules out a token cap, and `13,185`-character multibyte text failed at `32,769` UTF-8 bytes with the explicit byte message, so `32,768` UTF-8 bytes is the effective ceiling for all UTF-8 text.
+- **Marker recall and truncation.** Under `--no-video`, accepted sessions received `input.accepted` and emitted no commands before timeout because Skydive waited for video frames. On a blank `1280x720` Xvfb desktop with `--dry-run --audio` and no audio devices, the no-file control returned `NONE`, while `4,096`-byte ASCII, two `32,768`-byte ASCII runs, and one `32,768`-byte multibyte UTF-8 run all returned their start, middle, and end markers verbatim. We observed no truncation up to `32,768` UTF-8 bytes. Because model recall is probabilistic, a missed marker in another run would be insufficient on its own to prove server truncation.
+- **Client preflight decision.** The client keeps its `8 MiB` `session` limit and `10 MiB` offer limit unchanged and adds no client-side `32 KiB` refusal. The `32,768`-byte cap is an undocumented backend validation rule on `chatgpt.com/realtime/sd`. Keeping enforcement on the server avoids breaking future backend increases or alternate signaling endpoints, while oversized contexts already fail quickly before `session.created` with an `invalid_session` error for `session.context` and execute no prompt or desktop action.
+
 ## 3. WebRTC Media & DataChannel Configuration
 
 Extracted directly from `SkydiveTransceiver.LocalPeer` (`0x100bd5478` and `0x100bd5cc0..0x100bd5d04`):
