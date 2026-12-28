@@ -5847,14 +5847,13 @@ where
                         terminal_executed = true;
                         executor.execute_cancellable(&u.id, cmd, None).await
                     } else if cmd.kind == CommandKind::Confirm {
-                        let mut unreportable_confirm = false;
                         let decision = if cancelled_confirm {
                             if !busy.release(&mut video, executor).await && busy.safety_blocked && busy.exit.is_none() {
                                 busy.release(&mut video, executor).await;
                             }
                             ConfirmDecision::Cancelled { safety_blocked: busy.safety_blocked }
                         } else if !confirm_result_fits_wire_limit(&u.id) {
-                            unreportable_confirm = true;
+                            force_nack = true;
                             ConfirmDecision::Unavailable {
                                 reason: "confirmation denied: command id exceeds wire limit".into(),
                             }
@@ -5922,7 +5921,6 @@ where
                                 break;
                             }
                         }
-                        force_nack |= unreportable_confirm;
                         CommandExecutionResult {
                             command_id: u.id.clone(),
                             ok: error.is_none(),
@@ -9221,6 +9219,90 @@ pub(crate) mod tests {
                 assert_eq!(nacks[0].1, "command results exceed wire limit", "id_len={id_len}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_unreportable_confirm_cleanup_nacks_instead_of_sending_partial_batch() {
+        struct ShutdownOnCleanupRunner {
+            executed_ids: Mutex<Vec<String>>,
+            shutdown: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        impl CommandRunner for ShutdownOnCleanupRunner {
+            async fn execute_cancellable(
+                &self,
+                command_id: &str,
+                _cmd: &CommandBody,
+                _cancellation: Option<&watch::Receiver<bool>>,
+            ) -> CommandExecutionResult {
+                self.executed_ids.lock().unwrap().push(command_id.to_string());
+                CommandExecutionResult {
+                    command_id: command_id.to_string(),
+                    ok: true,
+                    error: None,
+                    output: None,
+                    timing: None,
+                }
+            }
+
+            async fn cancel_owned_input(&self) {
+                if let Some(tx) = self.shutdown.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::yield_now().await;
+            }
+
+            async fn release_all(&self) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+
+        let confirm_id = "c".repeat(65_370);
+        let inbound_wire = format!(
+            r#"{{"type":"computer.commands","batch_seq":1,"updates":[{{"op":"ready","id":"p1","command":{{"type":"click"}}}},{{"op":"ready","id":"{confirm_id}","command":{{"type":"confirm"}}}}]}}"#
+        );
+        assert!(inbound_wire.len() <= MAX_EVENT_BYTES);
+        let batch = ServerEvent::parse_wire(inbound_wire.as_bytes()).unwrap();
+
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let runner =
+            ShutdownOnCleanupRunner { executed_ids: Mutex::new(Vec::new()), shutdown: Mutex::new(Some(shutdown_tx)) };
+        let overlay = OverlayState::new();
+        ev_tx.send(batch).await.unwrap();
+
+        let config = EventLoopConfig {
+            confirm: Some(Arc::new(|_| panic!("unreportable confirm must not prompt"))),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_event_loop_with_config(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                config,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            ),
+        )
+        .await
+        .expect("shutdown during unreportable confirm cleanup must not hang")
+        .unwrap();
+
+        assert_eq!(*runner.executed_ids.lock().unwrap(), vec!["p1"]);
+        assert!(session.sent_results.lock().unwrap().is_empty(), "must not send a partial batch on shutdown");
+        let nacks = session.sent_nacks.lock().unwrap();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0], (Some(1), "command results exceed wire limit".into()));
     }
 
     #[test]
