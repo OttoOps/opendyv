@@ -3388,16 +3388,21 @@ fn partition_command_results(
     chunks
 }
 
+enum BatchResults {
+    Send(Vec<CommandExecutionResult>),
+    Oversized,
+}
+
 async fn send_command_results_fitted<S: SessionTransport>(
     session: &S,
     batch_seq: Option<u64>,
-    results: Vec<CommandExecutionResult>,
+    results: BatchResults,
 ) -> bool {
-    if results.is_empty() {
-        return false;
-    }
-    let count = results.len();
-    let chunks = partition_command_results(batch_seq, results);
+    let (count, chunks) = match results {
+        BatchResults::Send(results) if results.is_empty() => return false,
+        BatchResults::Send(results) => (results.len(), partition_command_results(batch_seq, results)),
+        BatchResults::Oversized => (1, Vec::new()),
+    };
     if chunks.is_empty() {
         warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
         if let Err(err) = session.send_nack(batch_seq, "command results exceed wire limit".into()).await {
@@ -4681,39 +4686,42 @@ async fn send_batch_reports_driving<S: SessionTransport, F: Future<Output = ()>>
     video: &mut SessionVideo<'_>,
     executor: &impl CommandRunner,
     batch_seq: Option<u64>,
-    results: Vec<CommandExecutionResult>,
+    results: BatchResults,
     timing_records: Vec<TelemetryRecord>,
     task_finish_seq: Option<u64>,
 ) {
-    let sent = if results.is_empty() {
-        false
-    } else {
-        let count = results.len();
-        let chunks = partition_command_results(batch_seq, results);
-        if chunks.is_empty() {
-            warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
-            let send = busy.session.send_nack(batch_seq, "command results exceed wire limit".into());
-            match busy.drive_send(video, executor, send).await {
-                Some(Err(err)) => warn!("Failed to send computer.input.nack for oversized results: {err}"),
-                Some(Ok(())) => {}
-                None => return,
-            }
-            false
-        } else {
-            let mut complete = chunks.iter().map(Vec::len).sum::<usize>() == count;
-            for chunk in chunks {
-                let send = busy.session.send_command_results(batch_seq, chunk);
+    let sent = match results {
+        BatchResults::Send(results) if results.is_empty() => false,
+        other => {
+            let (count, chunks) = match other {
+                BatchResults::Send(results) => (results.len(), partition_command_results(batch_seq, results)),
+                BatchResults::Oversized => (1, Vec::new()),
+            };
+            if chunks.is_empty() {
+                warn!(batch_seq = ?batch_seq, "Command results could not fit within 64 KiB wire limit; sending nack");
+                let send = busy.session.send_nack(batch_seq, "command results exceed wire limit".into());
                 match busy.drive_send(video, executor, send).await {
+                    Some(Err(err)) => warn!("Failed to send computer.input.nack for oversized results: {err}"),
                     Some(Ok(())) => {}
-                    Some(Err(err)) => {
-                        warn!("Failed to send command results: {err}");
-                        complete = false;
-                        break;
-                    }
                     None => return,
                 }
+                false
+            } else {
+                let mut complete = chunks.iter().map(Vec::len).sum::<usize>() == count;
+                for chunk in chunks {
+                    let send = busy.session.send_command_results(batch_seq, chunk);
+                    match busy.drive_send(video, executor, send).await {
+                        Some(Ok(())) => {}
+                        Some(Err(err)) => {
+                            warn!("Failed to send command results: {err}");
+                            complete = false;
+                            break;
+                        }
+                        None => return,
+                    }
+                }
+                complete
             }
-            complete
         }
     };
     if let Some(seq) = task_finish_seq {
@@ -4741,7 +4749,7 @@ async fn send_batch_reports_driving<S: SessionTransport, F: Future<Output = ()>>
 async fn send_batch_reports(
     session: &impl SessionTransport,
     batch_seq: Option<u64>,
-    results: Vec<CommandExecutionResult>,
+    results: BatchResults,
     timing_records: Vec<TelemetryRecord>,
     exiting: bool,
     task_finish_seq: Option<u64>,
@@ -4813,7 +4821,7 @@ async fn acknowledge_terminal_batch<S, E>(
     {
         records.push(record);
     }
-    send_batch_reports(session, batch.batch_seq, vec![res], records, true, None, config).await;
+    send_batch_reports(session, batch.batch_seq, BatchResults::Send(vec![res]), records, true, None, config).await;
     config.cancel_remaining(stream_tracker, &batch.updates);
 }
 
@@ -5754,6 +5762,7 @@ where
                 let mut has_approved_confirm = false;
                 let mut approved_confirm_ids = Vec::new();
                 let mut batch_failed = false;
+                let mut force_nack = false;
                 let mut terminal_executed = false;
                 let mut task_finish_seq = None;
                 let mut handled = 0;
@@ -5838,12 +5847,14 @@ where
                         terminal_executed = true;
                         executor.execute_cancellable(&u.id, cmd, None).await
                     } else if cmd.kind == CommandKind::Confirm {
+                        let mut unreportable_confirm = false;
                         let decision = if cancelled_confirm {
                             if !busy.release(&mut video, executor).await && busy.safety_blocked && busy.exit.is_none() {
                                 busy.release(&mut video, executor).await;
                             }
                             ConfirmDecision::Cancelled { safety_blocked: busy.safety_blocked }
                         } else if !confirm_result_fits_wire_limit(&u.id) {
+                            unreportable_confirm = true;
                             ConfirmDecision::Unavailable {
                                 reason: "confirmation denied: command id exceeds wire limit".into(),
                             }
@@ -5911,6 +5922,7 @@ where
                                 break;
                             }
                         }
+                        force_nack |= unreportable_confirm;
                         CommandExecutionResult {
                             command_id: u.id.clone(),
                             ok: error.is_none(),
@@ -6039,6 +6051,7 @@ where
                 } else {
                     config.cancel_remaining(busy.stream, &batch.updates[handled..]);
                 }
+                let batch_results = if force_nack { BatchResults::Oversized } else { BatchResults::Send(results) };
                 let should_exit = busy.exit.is_some() || terminal_executed;
                 if should_exit {
                     video.pending_write = None;
@@ -6048,7 +6061,7 @@ where
                     send_batch_reports(
                         busy.session,
                         batch_seq,
-                        results,
+                        batch_results,
                         timing_records,
                         true,
                         task_finish_seq,
@@ -6061,7 +6074,7 @@ where
                         &mut video,
                         executor,
                         batch_seq,
-                        results,
+                        batch_results,
                         timing_records,
                         task_finish_seq,
                     )
@@ -9142,52 +9155,71 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unreportable_confirm_blocks_guarded_command_and_never_sends_partial_batch() {
-        let oversized_id = "c".repeat(65_380);
-        for (dry_run, prefix_move) in [(false, false), (true, false), (false, true)] {
-            let (ev_tx, ev_rx) = mpsc::channel(4);
-            let (_frame_tx, mut frame_rx) = mpsc::channel(1);
-            let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
-            let (mut session, _closed_tx) = FakeSession::new(ev_rx);
-            let runner = FakeRunner::default();
-            let overlay = OverlayState::new();
-            let mut updates = Vec::new();
-            if prefix_move {
-                updates.push(ready_update("m1", parse_dsl_line("move 10,20").unwrap()));
+        // 65,370 bytes fits the shorter `confirmation_denied` result (65,532 bytes) but exceeds
+        // MAX_EVENT_BYTES for the approved `{"review":"continued"}` result (65,538 bytes);
+        // 65,380 bytes exceeds MAX_EVENT_BYTES for both.
+        let denial_fits_id = "c".repeat(65_370);
+        let denial_only = CommandExecutionResult {
+            command_id: denial_fits_id.clone(),
+            ok: false,
+            error: Some("confirmation denied: command id exceeds wire limit".into()),
+            output: Some("denied".into()),
+            timing: None,
+        };
+        assert!(fits_wire_limit(&ClientEvent::command_results(vec![denial_only])));
+        assert!(!confirm_result_fits_wire_limit(&denial_fits_id));
+
+        for id_len in [65_370, 65_380] {
+            let oversized_id = "c".repeat(id_len);
+            for (dry_run, prefix_move) in [(false, false), (true, false), (false, true)] {
+                let (ev_tx, ev_rx) = mpsc::channel(4);
+                let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+                let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+                let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+                let runner = FakeRunner::default();
+                let overlay = OverlayState::new();
+                let mut updates = Vec::new();
+                if prefix_move {
+                    updates.push(ready_update("m1", parse_dsl_line("move 10,20").unwrap()));
+                }
+                updates.push(ready_update(&oversized_id, CommandBody::empty(CommandKind::Confirm)));
+                updates.push(ready_update("act", CommandBody::empty(CommandKind::Click)));
+                ev_tx.send(ServerEvent::ComputerCommands { batch_seq: Some(1), updates }).await.unwrap();
+                close_after_results(ev_tx, session.nacks_watcher(), 1);
+
+                let config = EventLoopConfig {
+                    dry_run,
+                    confirm: Some(Arc::new(|_| panic!("unreportable confirm must not prompt"))),
+                    ..Default::default()
+                };
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    run_event_loop_with_config(
+                        &mut session,
+                        &runner,
+                        &overlay,
+                        None,
+                        None,
+                        &mut frame_rx,
+                        &mut stdin_rx,
+                        config,
+                        std::future::pending(),
+                    ),
+                )
+                .await
+                .expect("unreportable confirm must not hang")
+                .unwrap();
+
+                let executed = runner.executed_ids.lock().unwrap().clone();
+                assert_eq!(executed, if prefix_move { vec!["m1"] } else { Vec::<&str>::new() }, "id_len={id_len}");
+                assert!(
+                    session.sent_results.lock().unwrap().is_empty(),
+                    "id_len={id_len}: must not send a partial or denial batch"
+                );
+                let nacks = session.sent_nacks.lock().unwrap();
+                assert_eq!(nacks.len(), 1, "id_len={id_len}");
+                assert_eq!(nacks[0].1, "command results exceed wire limit", "id_len={id_len}");
             }
-            updates.push(ready_update(&oversized_id, CommandBody::empty(CommandKind::Confirm)));
-            updates.push(ready_update("act", CommandBody::empty(CommandKind::Click)));
-            ev_tx.send(ServerEvent::ComputerCommands { batch_seq: Some(1), updates }).await.unwrap();
-            close_after_results(ev_tx, session.nacks_watcher(), 1);
-
-            let config = EventLoopConfig {
-                dry_run,
-                confirm: Some(Arc::new(|_| panic!("unreportable confirm must not prompt"))),
-                ..Default::default()
-            };
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                run_event_loop_with_config(
-                    &mut session,
-                    &runner,
-                    &overlay,
-                    None,
-                    None,
-                    &mut frame_rx,
-                    &mut stdin_rx,
-                    config,
-                    std::future::pending(),
-                ),
-            )
-            .await
-            .expect("unreportable confirm must not hang")
-            .unwrap();
-
-            let executed = runner.executed_ids.lock().unwrap().clone();
-            assert_eq!(executed, if prefix_move { vec!["m1"] } else { Vec::<&str>::new() });
-            assert!(session.sent_results.lock().unwrap().is_empty(), "must not send a partial batch");
-            let nacks = session.sent_nacks.lock().unwrap();
-            assert_eq!(nacks.len(), 1);
-            assert_eq!(nacks[0].1, "command results exceed wire limit");
         }
     }
 
@@ -11044,7 +11076,7 @@ pub(crate) mod tests {
             output: None,
             timing: None,
         };
-        send_batch_reports(&session, Some(1), vec![result], vec![], false, Some(1), &config).await;
+        send_batch_reports(&session, Some(1), BatchResults::Send(vec![result]), vec![], false, Some(1), &config).await;
         assert!(session.sent_results.lock().unwrap().is_empty());
         assert!(matches!(events.try_recv(), Ok(SessionEvent::Error(_))));
         assert!(events.try_recv().is_err());
