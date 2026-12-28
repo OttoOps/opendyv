@@ -12,8 +12,8 @@ pub use commands::{
     CommandBody, CommandKind, CommandPoint, CommandStyle, InkCommand, InkGesture, InkTool, Placement, parse_dsl_line,
 };
 pub use events::{
-    ClientEvent, CloseReason, CommandAppend, CommandExecutionResult, CommandUpdate, CommandUpdateOp, FrameTelemetry,
-    FrameTokenTotals, SafetyOutcome, ServerEvent,
+    CONFIRM_CONTINUED_OUTPUT, ClientEvent, CloseReason, CommandAppend, CommandExecutionResult, CommandUpdate,
+    CommandUpdateOp, FrameTelemetry, FrameTokenTotals, SafetyOutcome, ServerEvent,
 };
 pub use memory::{
     HistoryAttachment, HistoryAttachmentMediaType, HistoryItem, HistoryItemKind, HistorySession, TaskStateCheckpoint,

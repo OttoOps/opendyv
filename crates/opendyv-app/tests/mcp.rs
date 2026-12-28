@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
 use opendyv_protocol::{
-    ClientEvent, CloseReason, CommandBody, CommandKind, CommandUpdate, CommandUpdateOp, MAX_EVENT_BYTES, SafetyOutcome,
-    ServerEvent,
+    CONFIRM_CONTINUED_OUTPUT, ClientEvent, CloseReason, CommandBody, CommandKind, CommandUpdate, CommandUpdateOp,
+    MAX_EVENT_BYTES, SafetyOutcome, ServerEvent,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -246,14 +246,21 @@ async fn default_audio_off_progress_and_dry_run_confirmation_until_task_finish()
                 outcome: SafetyOutcome::Allowed,
                 explanation: Some(ACCOUNT.into()),
             }),
-            PeerAction::commands(1, vec![ready("ask", CommandKind::Confirm), ready(TOKEN, CommandKind::TaskFinish)]),
+            PeerAction::commands(
+                1,
+                vec![
+                    ready("ask", CommandKind::Confirm),
+                    ready("click", CommandKind::Click),
+                    ready(TOKEN, CommandKind::TaskFinish),
+                ],
+            ),
         ])
         .await
         .unwrap();
     let data = client.task_result("finished").await;
     assert_eq!(data["last_label"], "checking <redacted> <redacted>");
     assert_eq!(data["safety_outcomes"], json!(["allowed"]));
-    assert_eq!(data["executed_commands"], 2);
+    assert_eq!(data["executed_commands"], 3);
     assert_eq!(data["failed_commands"], 0);
     assert!(data["close_reason"].is_null());
     for expected in [
@@ -261,6 +268,7 @@ async fn default_audio_off_progress_and_dry_run_confirmation_until_task_finish()
         "checking <redacted> <redacted>",
         "safety: Allowed",
         "confirm succeeded",
+        "click succeeded",
         "task.finish succeeded",
         "task finished",
     ] {
@@ -270,7 +278,21 @@ async fn default_audio_off_progress_and_dry_run_confirmation_until_task_finish()
     else {
         panic!()
     };
-    assert!(results.len() == 2 && results.iter().all(|r| r.ok));
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.ok));
+    assert_eq!(results[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
+    assert_eq!(results[1].output, None);
+    assert_eq!(results[2].output, None);
+    let obs = client.peer.observation();
+    let wire: Value = serde_json::from_slice(&obs.command_result_messages[0]).unwrap();
+    assert_eq!(
+        wire["results"],
+        json!([
+            {"command_id": "ask", "status": "succeeded", "output": {"review": "continued"}},
+            {"command_id": "click", "status": "succeeded"},
+            {"command_id": TOKEN, "status": "succeeded"}
+        ])
+    );
     client.finish().await;
 }
 

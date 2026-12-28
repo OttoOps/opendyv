@@ -343,7 +343,7 @@ fn exercise(
         };
         desktop.focus(supervisor, start, wait)?;
         editor_log.drain(supervisor)?;
-        let mut session = LiveSession { runtime, peer, wait, batch: 0, ids: Vec::new() };
+        let mut session = LiveSession::new(runtime, peer, wait);
         let dsl = |id: &str, line: &str| Ok::<_, anyhow::Error>(ready(id, parse_dsl_line(line)?));
         let (center_x, center_y) = terminal_rect.center();
         session.commands(supervisor, vec![dsl("arm", &format!("move {center_x},{center_y}"))?])?;

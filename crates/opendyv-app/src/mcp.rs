@@ -1091,7 +1091,7 @@ mod tests {
     use tokio::io::{DuplexStream, Lines, duplex};
     use tokio::time::timeout;
 
-    use crate::runner::tests::run_mock_commands;
+    use crate::runner::tests::{run_mock_commands, run_mock_stream_with_results};
     use crate::{Cli, Commands};
 
     fn options(flags: &[&str]) -> RunOptions {
@@ -1233,34 +1233,41 @@ mod tests {
         let mut lines = BufReader::new(response).lines();
         let holding = case.starts_with("hold");
         let elicit = case != "unsupported";
-        let run = serve(options(&[]), BufReader::new(input), output, move |opts, hooks, shutdown, output| async move {
-            assert!(!opts.dry_run && !opts.no_video && opts.no_audio);
-            assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
-            assert!(hooks.quiet_stdout);
-            assert_eq!(hooks.confirm.is_some(), elicit);
-            output.remember(&Credentials {
-                access_token: SECRET.into(),
-                account_id: Some(ACCOUNT.into()),
-                source: AuthSource::EnvVar,
-            });
-            (hooks.observe)(SessionEvent::Log("frame-payload".into()));
-            let mut batch = if holding {
-                let mut sleep = CommandBody::empty(CommandKind::Sleep);
-                sleep.ms = Some(10000);
-                vec![CommandBody::empty(CommandKind::Hold), sleep]
-            } else {
-                let mut confirm = CommandBody::empty(CommandKind::Confirm);
-                confirm.title = Some(format!("Allow {SECRET} {ACCOUNT}?"));
-                vec![confirm]
-            };
-            batch.push(CommandBody::empty(CommandKind::Click));
-            batch.push(CommandBody::empty(CommandKind::TaskFinish));
-            let executed = run_mock_commands(hooks, shutdown, batch).await?;
-            assert_eq!(executed.contains(&CommandKind::Click), case == "approve", "{case}");
-            if holding {
-                assert_eq!(executed, [CommandKind::Hold, CommandKind::Sleep]);
+        let wire_results = Arc::new(Mutex::new(Vec::new()));
+        let wire_results_sink = Arc::clone(&wire_results);
+        let run = serve(options(&[]), BufReader::new(input), output, move |opts, hooks, shutdown, output| {
+            let wire_results_sink = Arc::clone(&wire_results_sink);
+            async move {
+                assert!(!opts.dry_run && !opts.no_video && opts.no_audio);
+                assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
+                assert!(hooks.quiet_stdout);
+                assert_eq!(hooks.confirm.is_some(), elicit);
+                output.remember(&Credentials {
+                    access_token: SECRET.into(),
+                    account_id: Some(ACCOUNT.into()),
+                    source: AuthSource::EnvVar,
+                });
+                (hooks.observe)(SessionEvent::Log("frame-payload".into()));
+                let mut batch = if holding {
+                    let mut sleep = CommandBody::empty(CommandKind::Sleep);
+                    sleep.ms = Some(10000);
+                    vec![CommandBody::empty(CommandKind::Hold), sleep]
+                } else {
+                    let mut confirm = CommandBody::empty(CommandKind::Confirm);
+                    confirm.title = Some(format!("Allow {SECRET} {ACCOUNT}?"));
+                    vec![confirm]
+                };
+                batch.push(CommandBody::empty(CommandKind::Click));
+                batch.push(CommandBody::empty(CommandKind::TaskFinish));
+                let (executed, results) =
+                    run_mock_stream_with_results(hooks, shutdown, batch, mpsc::channel(4)).await?;
+                assert_eq!(executed.contains(&CommandKind::Click), case == "approve", "{case}");
+                if holding {
+                    assert_eq!(executed, [CommandKind::Hold, CommandKind::Sleep]);
+                }
+                *wire_results_sink.lock().unwrap() = results;
+                Ok(())
             }
-            Ok(())
         });
         let drive = async {
             let capabilities = if elicit { json!({"elicitation":{}}) } else { json!({}) };
@@ -1331,6 +1338,30 @@ mod tests {
         };
         let (result, ()) = timeout(Duration::from_secs(4), async { tokio::join!(run, drive) }).await.unwrap();
         result.unwrap();
+        if !holding && !matches!(case, "cancel" | "eof" | "timeout") {
+            let results = wire_results.lock().unwrap().clone();
+            let wire: Value = serde_json::from_slice(
+                &opendyv_protocol::ClientEvent::command_results(results).to_wire_bytes().unwrap(),
+            )
+            .unwrap();
+            if case == "approve" {
+                assert_eq!(
+                    wire["results"],
+                    json!([
+                        {"command_id": "0", "status": "succeeded", "output": {"review": "continued"}},
+                        {"command_id": "1", "status": "succeeded"},
+                        {"command_id": "2", "status": "succeeded"}
+                    ]),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    wire["results"],
+                    json!([{"command_id": "0", "status": "failed", "code": "confirmation_denied"}]),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -2023,6 +2054,14 @@ mod tests {
             let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, drive) }).await.unwrap();
             result.unwrap();
             let results = results_holder.lock().unwrap();
+            let wire: Value = serde_json::from_slice(
+                &opendyv_protocol::ClientEvent::command_results(results.clone()).to_wire_bytes().unwrap(),
+            )
+            .unwrap();
+            assert!(
+                wire["results"].as_array().unwrap().iter().all(|entry| entry.get("output").is_none()),
+                "{case}: local privacy prompts must not emit wire output: {wire}"
+            );
             match case {
                 "terminal-approve" => assert!(results[0].ok && results[1].ok, "{results:?}"),
                 "terminal-decline" => {

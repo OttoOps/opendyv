@@ -482,6 +482,11 @@ impl ServerEvent {
     }
 }
 
+/// Wire `output` JSON for an accepted Skydive `confirm` command (`{"review":"continued"}`).
+///
+/// Verified statically against `Skydive.app` (`com.openai.sky.dive` 26.1222.1002638).
+pub const CONFIRM_CONTINUED_OUTPUT: &str = r#"{"review":"continued"}"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandExecutionResult {
     pub command_id: String,
@@ -585,17 +590,45 @@ mod wire_command_results {
         "execution_failed"
     }
 
+    fn is_valid_wire_output(value: &serde_json::Value) -> bool {
+        let Some(map) = value.as_object() else {
+            return false;
+        };
+        if map.len() != 1 {
+            return false;
+        }
+        if let Some(review) = map.get("review") {
+            return matches!(review.as_str(), Some("continued" | "elapsed"));
+        }
+        if let Some(canvases) = map.get("canvases").and_then(serde_json::Value::as_array) {
+            return canvases.iter().all(|canvas| {
+                canvas.as_object().is_some_and(|entry| {
+                    entry.len() == 2
+                        && entry.get("canvas_id").is_some_and(serde_json::Value::is_string)
+                        && matches!(entry.get("status").and_then(serde_json::Value::as_str), Some("open" | "closed"))
+                })
+            });
+        }
+        false
+    }
+
     pub fn serialize<S: Serializer>(results: &[CommandExecutionResult], serializer: S) -> Result<S::Ok, S::Error> {
         let wire: Vec<OutgoingResult<'_>> = results
             .iter()
             .map(|r| {
-                // Keep local inspect diagnostics out of the result. The service rejects
-                // a synthesized display/width/height/os object with invalid_event.
-                let output = r
-                    .output
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .filter(|v| v.is_object());
+                // Only succeeded results carry wire `output`, and only the shapes Skydive's
+                // computer-profile schema accepts (`{"review":"continued"|"elapsed"}` or
+                // `{"canvases":[{"canvas_id":...,"status":"open"|"closed"}]}`). Plain local
+                // diagnostics (`"dry-run"`, `"confirmed"`, inspect strings) and other JSON
+                // objects stay off the wire so the service never rejects them with `invalid_event`.
+                let output =
+                    r.ok.then(|| {
+                        r.output
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                            .filter(is_valid_wire_output)
+                    })
+                    .flatten();
                 let code = (!r.ok).then(|| wire_failure_code(r));
                 debug_assert!(code.is_none_or(is_valid_wire_code));
                 OutgoingResult {
@@ -1054,6 +1087,98 @@ mod tests {
         let bytes = ClientEvent::command_results(vec![result]).to_wire_bytes().unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["results"][0], serde_json::json!({"command_id":"inspect-1", "status":"succeeded"}));
+    }
+
+    #[test]
+    fn confirm_review_and_canvas_outputs_match_skydive_wire_schema() {
+        let approved = CommandExecutionResult {
+            command_id: "cf-ok".into(),
+            ok: true,
+            error: None,
+            output: Some(CONFIRM_CONTINUED_OUTPUT.into()),
+            timing: None,
+        };
+        let elapsed = CommandExecutionResult {
+            command_id: "cf-elapsed".into(),
+            ok: true,
+            error: None,
+            output: Some(r#"{"review":"elapsed"}"#.into()),
+            timing: None,
+        };
+        let canvases = CommandExecutionResult {
+            command_id: "cv-list".into(),
+            ok: true,
+            error: None,
+            output: Some(
+                r#"{"canvases":[{"canvas_id":"c1","status":"open"},{"canvas_id":"c2","status":"closed"}]}"#.into(),
+            ),
+            timing: None,
+        };
+        let bytes = ClientEvent::command_results(vec![approved, elapsed, canvases]).to_wire_bytes().unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            wire["results"][0],
+            serde_json::json!({"command_id": "cf-ok", "status": "succeeded", "output": {"review": "continued"}})
+        );
+        assert_eq!(
+            wire["results"][1],
+            serde_json::json!({"command_id": "cf-elapsed", "status": "succeeded", "output": {"review": "elapsed"}})
+        );
+        assert_eq!(
+            wire["results"][2],
+            serde_json::json!({
+                "command_id": "cv-list",
+                "status": "succeeded",
+                "output": {"canvases": [{"canvas_id": "c1", "status": "open"}, {"canvas_id": "c2", "status": "closed"}]}
+            })
+        );
+
+        let ClientEvent::ComputerCommandResults { results, .. } = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("expected command results");
+        };
+        assert_eq!(results[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
+        assert_eq!(results[1].output.as_deref(), Some(r#"{"review":"elapsed"}"#));
+        assert!(results[0].ok && results[1].ok && results[2].ok);
+    }
+
+    #[test]
+    fn wire_results_omit_invalid_and_failed_outputs() {
+        for (id, output) in [
+            ("plain-confirmed", "confirmed"),
+            ("plain-dry-run", "dry-run"),
+            ("guessed-approved", r#"{"approved":true}"#),
+            ("guessed-confirmed", r#"{"confirmed":true}"#),
+            ("guessed-decision", r#"{"decision":"approved"}"#),
+            ("guessed-inspect", r#"{"display":"1920x1080","width":1920,"height":1080,"os":"linux"}"#),
+            ("invalid-review-value", r#"{"review":"approved"}"#),
+            ("extra-review-key", r#"{"review":"continued","extra":true}"#),
+            ("invalid-canvas-status", r#"{"canvases":[{"canvas_id":"c1","status":"paused"}]}"#),
+            ("invalid-canvas-extra", r#"{"canvases":[{"canvas_id":"c1","status":"open","extra":1}]}"#),
+            ("invalid-canvas-type", r#"{"canvases":[{"canvas_id":1,"status":"open"}]}"#),
+        ] {
+            let result = CommandExecutionResult {
+                command_id: id.into(),
+                ok: true,
+                error: None,
+                output: Some(output.into()),
+                timing: None,
+            };
+            let wire = serde_json::to_value(ClientEvent::command_results(vec![result])).unwrap();
+            assert_eq!(wire["results"][0], serde_json::json!({"command_id": id, "status": "succeeded"}), "{id}");
+        }
+
+        let failed = CommandExecutionResult {
+            command_id: "cf-fail".into(),
+            ok: false,
+            error: Some("confirmation_denied".into()),
+            output: Some(CONFIRM_CONTINUED_OUTPUT.into()),
+            timing: None,
+        };
+        let wire = serde_json::to_value(ClientEvent::command_results(vec![failed])).unwrap();
+        assert_eq!(
+            wire["results"][0],
+            serde_json::json!({"command_id": "cf-fail", "status": "failed", "code": "confirmation_denied"})
+        );
     }
 
     #[test]

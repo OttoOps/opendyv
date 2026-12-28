@@ -797,6 +797,8 @@ mod tests {
         assert!(results[..4].iter().all(|r| r.ok));
         assert!(!results[4].ok);
         assert_eq!(results[4].error.as_deref(), Some("malformed_drawing"));
+        assert_eq!(results[0].command_id, "ask");
+        assert_eq!(results[0].output.as_deref(), Some(opendyv_protocol::CONFIRM_CONTINUED_OUTPUT));
         assert_eq!(results[1].command_id, "move");
         assert_eq!(results[1].output, None);
         session.poll(&ctx);

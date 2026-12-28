@@ -186,7 +186,7 @@ impl Lab<'_> {
                 let seen = peer.observation();
                 Ok((seen.channel_opened && seen.video.iter().any(|v| v.frames > 0)).then_some(()))
             })?;
-            let mut live = LiveSession { runtime, peer, wait, batch: 0, ids: vec![] };
+            let mut live = LiveSession::new(runtime, peer, wait);
             live.send_commands(vec![ready("authorize", parse_dsl_line("confirm synthetic-approval-marker")?)])?;
             let prompt = terminal_until(self.sup, &mut terminal, wait, " / n]: ")?;
             let code =
@@ -200,7 +200,7 @@ impl Lab<'_> {
             live.send_commands(vec![ready("stop", CommandBody::empty(CommandKind::Stop))])?;
             self.sup.finish_expected_daemon(child, deadline(wait)?)?;
             expect_closed(self.sup, peer, pid, deadline(wait)?)?;
-            ensure!(results_complete(&peer.observation(), 0, &live.ids)?, "incomplete recording");
+            ensure!(live.results_complete(&peer.observation())?, "incomplete recording");
             Ok(token.to_owned())
         })?;
         self.events()?;
@@ -254,6 +254,7 @@ impl Lab<'_> {
             "secretmemo",
             "synthetic-approval-marker",
             "confirmed",
+            "continued",
             "audio",
             "video",
             "screen",

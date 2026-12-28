@@ -34,9 +34,9 @@ use opendyv_platform::{
     WindowTrackingCapability, detect_display_server, detect_input_backend, list_displays_detailed, staleness_limit,
 };
 use opendyv_protocol::{
-    ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult, CommandKind, CommandTiming,
-    CommandUpdate, CommandUpdateOp, InkCommand, InkGesture, InkTool, MAX_EVENT_BYTES, ReasoningEffort, SafetyOutcome,
-    ServerEvent, StartupTiming, TelemetryRecord, TelemetryReport,
+    CONFIRM_CONTINUED_OUTPUT, ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult,
+    CommandKind, CommandTiming, CommandUpdate, CommandUpdateOp, InkCommand, InkGesture, InkTool, MAX_EVENT_BYTES,
+    ReasoningEffort, SafetyOutcome, ServerEvent, StartupTiming, TelemetryRecord, TelemetryReport,
 };
 use opendyv_transceiver::{
     AudioSendDiagnostics, AudioTransportStats, InboundAudioReceiver, PeerConfig, SessionConfig, SkydiveSession,
@@ -3335,6 +3335,11 @@ fn fit_single_result(_batch_seq: Option<u64>, mut res: CommandExecutionResult) -
     if fits_wire_limit(&ClientEvent::command_results(vec![res.clone()])) {
         return Some(res);
     }
+    // Never strip a required confirm review output down to a status-only result, which the server
+    // rejects with `invalid_result`; returning None lets the caller NACK instead.
+    if res.ok && res.output.as_deref() == Some(CONFIRM_CONTINUED_OUTPUT) {
+        return None;
+    }
     // Try status-only acknowledgement (preserving `ok` without optional output/error) before NACKing.
     res.output = None;
     res.error = None;
@@ -5858,7 +5863,7 @@ where
                                 if !u.id.is_empty() {
                                     approved_confirm_ids.push(u.id.clone());
                                 }
-                                (None, if config.dry_run { "dry-run" } else { "confirmed" })
+                                (None, CONFIRM_CONTINUED_OUTPUT)
                             }
                             ConfirmDecision::Denied { reason } | ConfirmDecision::Unavailable { reason } => {
                                 busy.cleanup(&mut video, executor.cancel_owned_input()).await;
@@ -8514,7 +8519,19 @@ pub(crate) mod tests {
             let sent = session.sent_results.lock().unwrap();
             assert_eq!(sent.len(), 1);
             assert!(sent[0].1[0].ok);
-            assert_eq!(sent[0].1[0].output.as_deref(), Some("confirmed"));
+            assert_eq!(sent[0].1[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
+            let wire: serde_json::Value =
+                serde_json::from_slice(&ClientEvent::command_results(sent[0].1.clone()).to_wire_bytes().unwrap())
+                    .unwrap();
+            assert_eq!(
+                wire["results"][0],
+                serde_json::json!({
+                    "command_id": sent[0].1[0].command_id,
+                    "status": "succeeded",
+                    "output": {"review": "continued"}
+                })
+            );
+            assert_eq!(wire["results"][1], serde_json::json!({"command_id": "c2", "status": "succeeded"}));
         }
 
         // 2. Late approval for retired confirm #1 must NOT approve confirm #2!
@@ -9064,8 +9081,46 @@ pub(crate) mod tests {
 
             let sent = session.sent_results.lock().unwrap();
             assert!(sent[0].1[0].ok);
-            assert_eq!(sent[0].1[0].output.as_deref(), Some("dry-run"));
+            assert_eq!(sent[0].1[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
+            let wire: serde_json::Value =
+                serde_json::from_slice(&ClientEvent::command_results(sent[0].1.clone()).to_wire_bytes().unwrap())
+                    .unwrap();
+            assert_eq!(
+                wire["results"][0],
+                serde_json::json!({
+                    "command_id": "cf-dry",
+                    "status": "succeeded",
+                    "output": {"review": "continued"}
+                })
+            );
         }
+    }
+
+    #[test]
+    fn fit_single_result_does_not_strip_required_confirm_output() {
+        let oversized_id = "c".repeat(MAX_EVENT_BYTES);
+        let confirm = CommandExecutionResult {
+            command_id: oversized_id.clone(),
+            ok: true,
+            error: None,
+            output: Some(CONFIRM_CONTINUED_OUTPUT.into()),
+            timing: None,
+        };
+        assert!(fit_single_result(None, confirm).is_none());
+
+        let borderline_id = "c".repeat(MAX_EVENT_BYTES - 150);
+        let confirm_borderline = CommandExecutionResult {
+            command_id: borderline_id.clone(),
+            ok: true,
+            error: None,
+            output: Some(CONFIRM_CONTINUED_OUTPUT.into()),
+            timing: None,
+        };
+        let status_only =
+            CommandExecutionResult { command_id: borderline_id, ok: true, error: None, output: None, timing: None };
+        assert!(fits_wire_limit(&ClientEvent::command_results(vec![status_only])));
+        assert!(!fits_wire_limit(&ClientEvent::command_results(vec![confirm_borderline.clone()])));
+        assert!(fit_single_result(None, confirm_borderline).is_none());
     }
 
     #[test]
@@ -9216,14 +9271,14 @@ pub(crate) mod tests {
 
     #[test]
     fn status_only_fallback_preserves_acknowledgement_near_wire_limit() {
-        // Construct a single result whose command_id + JSON object output exceeds 65,536 bytes,
+        // Construct a single result whose command_id + valid wire output exceeds 65,536 bytes,
         // while status-only (output=None, error=None) fits cleanly within MAX_EVENT_BYTES.
         let huge_id = "x".repeat(65_350);
         let res = CommandExecutionResult {
             command_id: huge_id.clone(),
             ok: true,
             error: None,
-            output: Some(format!(r#"{{"detail":"{}"}}"#, "y".repeat(200))),
+            output: Some(format!(r#"{{"canvases":[{{"canvas_id":"{}","status":"open"}}]}}"#, "y".repeat(200))),
             timing: Some(CommandTiming {
                 command_id: huge_id,
                 input_video_capture_ntp_ms: None,
@@ -10552,11 +10607,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn run_mock_stream(
+        hooks: SessionHooks,
+        shutdown: impl Future<Output = ShutdownReason>,
+        batch: Vec<CommandBody>,
+        channel: (mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>),
+    ) -> Result<Vec<CommandKind>> {
+        let (executed, _) = run_mock_stream_with_results(hooks, shutdown, batch, channel).await?;
+        Ok(executed)
+    }
+
+    pub(crate) async fn run_mock_stream_with_results(
         mut hooks: SessionHooks,
         shutdown: impl Future<Output = ShutdownReason>,
         batch: Vec<CommandBody>,
         (tx, rx): (mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>),
-    ) -> Result<Vec<CommandKind>> {
+    ) -> Result<(Vec<CommandKind>, Vec<CommandExecutionResult>)> {
         let (mut session, _closed) = FakeSession::new(rx);
         let runner = FakeRunner::default();
         let config = EventLoopConfig {
@@ -10586,7 +10651,9 @@ pub(crate) mod tests {
         if runner.executed.lock().unwrap().contains(&CommandKind::Sleep) {
             assert_eq!(runner.cancel_signals_observed.load(Ordering::SeqCst), 1);
         }
-        Ok(runner.executed.into_inner().unwrap())
+        let results =
+            session.sent_results.lock().unwrap().iter().flat_map(|(_, batch)| batch.iter().cloned()).collect();
+        Ok((runner.executed.into_inner().unwrap(), results))
     }
 
     fn observed_config() -> (EventLoopConfig, mpsc::UnboundedReceiver<SessionEvent>) {
@@ -10673,7 +10740,19 @@ pub(crate) mod tests {
             };
             assert_eq!(results.len(), 2);
             assert!(results.iter().all(|r| r.ok));
+            assert_eq!(results[0].command_id, "ask");
+            assert_eq!(results[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
             assert_eq!(results[1].command_id, HOOK_TEXT);
+            assert_eq!(results[1].output, None);
+            let obs = peer.observation();
+            let wire: serde_json::Value = serde_json::from_slice(&obs.command_result_messages[0]).unwrap();
+            assert_eq!(
+                wire["results"],
+                serde_json::json!([
+                    {"command_id": "ask", "status": "succeeded", "output": {"review": "continued"}},
+                    {"command_id": HOOK_TEXT, "status": "succeeded"}
+                ])
+            );
             peer.act(vec![PeerAction::session_closed(CloseReason::ServerClosed, HOOK_TEXT)]).await.unwrap();
         };
         std::io::stdout().write_all(b"<begin>").unwrap();
@@ -10954,7 +11033,7 @@ pub(crate) mod tests {
                 if let SessionEvent::CommandResult { seq, ok, command_id, error, output, .. } = event {
                     if seq == 1 {
                         assert_eq!(command_id, SAFE_TEXT);
-                        assert_eq!(output.as_deref(), Some(if approve { "confirmed" } else { "denied" }));
+                        assert_eq!(output.as_deref(), Some(if approve { CONFIRM_CONTINUED_OUTPUT } else { "denied" }));
                         assert_eq!(error.as_deref(), (!approve).then_some(SAFE_TEXT));
                     }
                     results.push((seq, ok));
@@ -10964,9 +11043,25 @@ pub(crate) mod tests {
             let sent = session.sent_results.lock().unwrap();
             assert_eq!(sent[0].1[0].command_id, HOOK_TEXT);
             assert_eq!(sent[0].1[0].ok, approve);
+            let wire: serde_json::Value =
+                serde_json::from_slice(&ClientEvent::command_results(sent[0].1.clone()).to_wire_bytes().unwrap())
+                    .unwrap();
             if approve {
+                assert_eq!(
+                    wire["results"][0],
+                    serde_json::json!({
+                        "command_id": HOOK_TEXT,
+                        "status": "succeeded",
+                        "output": {"review": "continued"}
+                    })
+                );
+                assert_eq!(wire["results"][1], serde_json::json!({"command_id": "guarded", "status": "succeeded"}));
                 assert_eq!(*runner.executed_ids.lock().unwrap(), ["guarded", "queued"]);
             } else {
+                assert_eq!(
+                    wire["results"],
+                    serde_json::json!([{"command_id": HOOK_TEXT, "status": "failed", "code": "confirmation_denied"}])
+                );
                 assert_eq!(sent[0].1.len(), 1);
                 assert_eq!(sent[0].1[0].error.as_deref(), Some(SAFE_TEXT));
                 assert!(runner.executed.lock().unwrap().is_empty());
@@ -14444,7 +14539,7 @@ pub(crate) mod tests {
             let results = session.sent_results.lock().unwrap();
             assert_eq!(results.len(), 1);
             assert!(results[0].1[0].ok, "confirmation should succeed after /audio-clear");
-            assert_eq!(results[0].1[0].output.as_deref(), Some("confirmed"));
+            assert_eq!(results[0].1[0].output.as_deref(), Some(CONFIRM_CONTINUED_OUTPUT));
         }
         dummy_peer.close().await.unwrap();
     }

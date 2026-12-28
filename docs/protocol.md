@@ -134,11 +134,45 @@ complete command. If any update fails to decode, the client rejects the whole ba
 | `type` | Purpose |
 | --- | --- |
 | `input.text.append` | Send user prompt/message (`event_id`, `source: "typed"`, `text`, optional `submission_id`) |
-| `computer.command.results` | Report executed command outcomes (`event_id`, `results[]` with `command_id`/`status`/`code` (omitted when `succeeded`; required and matching `^[a-z][a-z0-9._-]{0,31}$` when `failed`)/optional JSON-object `output`, optional `held_modifiers`) |
+| `computer.command.results` | Report executed command outcomes (`event_id`, `results[]` with `command_id`/`status`/`code` (omitted when `succeeded`; required and matching `^[a-z][a-z0-9._-]{0,31}$` when `failed`)/optional `output` on `succeeded`, optional `held_modifiers`) |
 | `computer.input.nack` | Reject stale/conflicting command batch (`event_id`, `nack`, optional `held_modifiers`) |
 | `tool.result.submit` | Submit tool execution result (`event_id`, `call_id`, `status`, `output`) |
 | `audio_clear` | Interrupt/clear queued assistant audio playback (`{"type":"audio_clear"}`) |
 | `telemetry.report` | Batched client startup/command/guardian telemetry (`event_id`, `records[]`) |
+
+### Command result outputs
+
+Static inspection of `Skydive.app` (`com.openai.sky.dive`, v26.1222.1002638,
+commit `559411cb4ea59507c487f110ab3cbad1780654fb`) shows two valid `output`
+objects on `status: "succeeded"` entries in `computer.command.results`:
+
+- `{"review": "continued"}` or `{"review": "elapsed"}` for a completed `confirm`
+  review.
+- `{"canvases": [{"canvas_id": "...", "status": "open"}]}` for `canvas.list`,
+  where each canvas `status` is `"open"` or `"closed"`.
+
+Failed results and all other commands omit `output`. The serializer drops local
+diagnostic strings such as `"dry-run"` or `"confirmed"`, and it drops other
+JSON objects so the server does not reject the event with `invalid_event`.
+
+When the user approves a Skydive `confirm` command, or when `--dry-run`
+auto-approves it without injecting input, `opendyv` sends:
+
+```json
+{"command_id": "c1", "status": "succeeded", "output": {"review": "continued"}}
+```
+
+`opendyv` never sends `{"review": "elapsed"}` for an unanswered prompt because
+Skydive treats `elapsed` as a succeeded review and continues the action. When
+the user denies a Skydive `confirm` command or the confirmation is cancelled,
+`opendyv` blocks the guarded action and sends `status: "failed"` with
+`code: "confirmation_denied"` or `code: "confirmation_cancelled"` and no
+`output`. `Skydive.app` sends `status: "interrupted"` with
+`code: "review_cancelled"` when its timed review is cancelled or dismissed.
+Local privacy confirmation gates send no `confirm` wire output. Live server
+verification of both approved and denied `confirm` results against
+`chatgpt.com/realtime/sd` remains separate from static inspection and offline
+mock-peer tests.
 
 ### Privacy refusals
 

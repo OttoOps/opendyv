@@ -153,7 +153,7 @@ pub fn verify(
         check_requests(server, 0, &[(TBO_PRIMARY_PATH, 200), (SIGNALING_PATH, 200)])?;
         verify_frame(supervisor, context, peer)?;
 
-        let mut session = LiveSession { runtime, peer, wait, batch: 0, ids: Vec::new() };
+        let mut session = LiveSession::new(runtime, peer, wait);
         let mut confirm = CommandBody::empty(CommandKind::Confirm);
         confirm.title = Some(PROMPT.into());
         session.send_commands(vec![ready("ask", confirm), ready("move", parse_dsl_line("move 480,270")?)])?;
@@ -203,7 +203,7 @@ pub fn verify(
         expect_closed(supervisor, peer, pid, until)?;
         let seen = peer.observation();
         ensure!(seen.offered_audio == [false] && seen.video.len() == 1, "unexpected MCP media negotiation");
-        ensure!(results_complete(&seen, 0, &session.ids)?, "missing MCP command result");
+        ensure!(session.results_complete(&seen)?, "missing MCP command result");
         after_exit(supervisor, until)?;
         assert_no_trailing_events_via_barrier(supervisor, log, remaining(), "after MCP exit", request_marker)?;
         ensure!(Instant::now() < until, "timed out checking MCP shutdown");

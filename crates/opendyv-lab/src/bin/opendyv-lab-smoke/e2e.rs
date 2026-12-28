@@ -280,6 +280,15 @@ fn drawing_updates() -> serde_json::Result<Vec<CommandUpdate>> {
 }
 
 pub(crate) fn results_complete(seen: &PeerObservation, start: usize, ids: &[String]) -> Result<bool> {
+    results_complete_with_confirm_ids(seen, start, ids, &HashSet::new())
+}
+
+pub(crate) fn results_complete_with_confirm_ids(
+    seen: &PeerObservation,
+    start: usize,
+    ids: &[String],
+    confirm_ids: &HashSet<String>,
+) -> Result<bool> {
     ensure!(seen.unparsed.is_empty() && seen.send_errors.is_empty(), "invalid or unsent DataChannel event");
     let mut missing: HashSet<_> = ids.iter().map(String::as_str).collect();
     ensure!(missing.len() == ids.len(), "duplicate scripted command ID");
@@ -297,7 +306,12 @@ pub(crate) fn results_complete(seen: &PeerObservation, start: usize, ids: &[Stri
         for result in results {
             let id = result["command_id"].as_str().context("missing command ID")?;
             ensure!(missing.remove(id), "unexpected or repeated result for {id}");
-            ensure!(*result == json!({"command_id": id, "status": "succeeded"}), "unexpected wire result: {result}");
+            let expected = if confirm_ids.contains(id) {
+                json!({"command_id": id, "status": "succeeded", "output": {"review": "continued"}})
+            } else {
+                json!({"command_id": id, "status": "succeeded"})
+            };
+            ensure!(*result == expected, "unexpected wire result: {result}");
         }
     }
     Ok(missing.is_empty())
@@ -642,11 +656,12 @@ pub(crate) struct LiveSession<'a> {
     wait: Duration,
     batch: u64,
     pub(crate) ids: Vec<String>,
+    confirm_ids: HashSet<String>,
 }
 
 impl<'a> LiveSession<'a> {
     pub(crate) fn new(runtime: &'a Runtime, peer: &'a MockPeer, wait: Duration) -> Self {
-        Self { runtime, peer, wait, batch: 0, ids: Vec::new() }
+        Self { runtime, peer, wait, batch: 0, ids: Vec::new(), confirm_ids: HashSet::new() }
     }
 
     pub(crate) fn send(&self, action: PeerAction) -> Result<()> {
@@ -655,6 +670,11 @@ impl<'a> LiveSession<'a> {
 
     pub(crate) fn send_commands(&mut self, updates: Vec<CommandUpdate>) -> Result<()> {
         self.batch += 1;
+        for update in &updates {
+            if update.command.as_ref().is_some_and(|cmd| cmd.kind == CommandKind::Confirm) {
+                self.confirm_ids.insert(update.id.clone());
+            }
+        }
         self.ids.extend(updates.iter().map(|u| u.id.clone()));
         self.send(PeerAction::commands(self.batch, updates))
     }
@@ -664,9 +684,13 @@ impl<'a> LiveSession<'a> {
         self.wait_results(supervisor)
     }
 
+    pub(crate) fn results_complete(&self, seen: &PeerObservation) -> Result<bool> {
+        results_complete_with_confirm_ids(seen, 0, &self.ids, &self.confirm_ids)
+    }
+
     fn wait_results(&self, supervisor: &mut Supervisor) -> Result<()> {
         supervisor.wait_for(self.wait, "live command results", |_, _| {
-            Ok(results_complete(&self.peer.observation(), 0, &self.ids)?.then_some(()))
+            Ok(self.results_complete(&self.peer.observation())?.then_some(()))
         })
     }
 }
@@ -851,9 +875,38 @@ mod tests {
         for result in [
             json!({"command_id":"move","ok":true}),
             json!({"command_id":"move","status":"succeeded","output":"dry-run"}),
+            json!({"command_id":"move","status":"succeeded","output":{"review":"continued"}}),
             json!({"command_id":"move","status":"failed"}),
         ] {
             assert!(results_complete(&observation(json!([result])), 0, &["move".into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn wire_results_require_review_continued_only_on_confirm_commands() {
+        let confirm_ids: HashSet<String> = ["ask".into()].into_iter().collect();
+        let ids = ["ask".into(), "move".into()];
+        let valid = json!([
+            {"command_id": "ask", "status": "succeeded", "output": {"review": "continued"}},
+            {"command_id": "move", "status": "succeeded"}
+        ]);
+        assert!(results_complete_with_confirm_ids(&observation(valid), 0, &ids, &confirm_ids).unwrap());
+
+        for bad in [
+            json!([
+                {"command_id": "ask", "status": "succeeded"},
+                {"command_id": "move", "status": "succeeded"}
+            ]),
+            json!([
+                {"command_id": "ask", "status": "succeeded", "output": {"approved": true}},
+                {"command_id": "move", "status": "succeeded"}
+            ]),
+            json!([
+                {"command_id": "ask", "status": "succeeded", "output": {"review": "continued"}},
+                {"command_id": "move", "status": "succeeded", "output": {"review": "continued"}}
+            ]),
+        ] {
+            assert!(results_complete_with_confirm_ids(&observation(bad), 0, &ids, &confirm_ids).is_err());
         }
     }
 }
