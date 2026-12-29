@@ -8,8 +8,8 @@ use base64::Engine as _;
 use opendyv_auth::sanitize_diagnostic_text;
 use opendyv_platform::{
     CaptureTarget, DesktopCommandExecutor, DisplayInfo, ExecutorConfig, GhostFrame, GhostPreview, H264ScreenCapturer,
-    InputBackendKind, InputOutcome, LensSlot, LensSource, OverlayState, PictureSize, PlatformError, PolicyEdit,
-    PrivacyMaskProvider, WindowRect, same_session_display,
+    InputBackendKind, InputOutcome, LensSlot, LensSource, LensStep, OverlayState, PictureSize, PlatformError,
+    PolicyEdit, PrivacyMaskProvider, WindowRect, same_session_display,
 };
 use opendyv_protocol::{CommandBody, CommandKind};
 use serde::Serialize;
@@ -58,6 +58,21 @@ pub(super) type TestFailExecuteFn = Arc<dyn Fn(&CommandBody) -> Option<String> +
 pub(super) type TestCaptureDelayFn = Arc<dyn Fn(usize, &AtomicBool) + Send + Sync>;
 
 #[cfg(test)]
+pub(super) type TestGhostStartFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+#[cfg(test)]
+pub(super) type TestGhostStopFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), PlatformError>> + Send>>;
+
+#[cfg(test)]
+pub(super) struct TestGhostHook {
+    pub display: DisplayInfo,
+    pub start: Arc<dyn Fn() -> TestGhostStartFuture + Send + Sync>,
+    pub stop: Arc<dyn Fn() -> TestGhostStopFuture + Send + Sync>,
+    pub launched: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(super) struct TestControlBackend {
     pub display: Option<TestDisplayFn>,
@@ -65,6 +80,7 @@ pub(super) struct TestControlBackend {
     pub validate_text: Option<TestValidateTextFn>,
     pub fail_execute: Option<TestFailExecuteFn>,
     pub capture_delay: Option<TestCaptureDelayFn>,
+    pub ghost_hook: Option<Arc<TestGhostHook>>,
     /// Keep the executor in dry-run even when `opts.dry_run` is false so offline tests can exercise
     /// live elicitation and display checks without injecting real input into any desktop.
     pub force_executor_dry_run: bool,
@@ -969,20 +985,122 @@ enum StepExecOutcome {
     Cancelled,
 }
 
+fn current_lens_geometry(executor: &DesktopCommandExecutor) -> Option<(WindowRect, PictureSize)> {
+    let lens = executor.lens()?.load()?;
+    let transform = lens.transform()?;
+    Some((transform.rect(), transform.encoded()))
+}
+
+fn lens_matches_latest_snapshot(
+    executor: &DesktopCommandExecutor,
+    privacy: &SessionPrivacy,
+    display: &DisplayInfo,
+    max_age: Duration,
+) -> bool {
+    let Some(lens) = executor.lens().and_then(|slot| slot.load()) else {
+        return true;
+    };
+    let Some(snapshot) = privacy.latest_windows() else {
+        return true;
+    };
+    match lens.follow(&snapshot, WindowRect::from(display), std::time::Instant::now(), max_age) {
+        LensStep::Keep => true,
+        LensStep::Show(live_rect) => lens.transform().is_some_and(|t| t.rect() == live_rect),
+        LensStep::Pause(reason) => lens.pause_reason() == Some(reason),
+    }
+}
+
+enum LensRefreshError {
+    Cancelled,
+    Failed(String),
+}
+
+struct LensRefreshCtx<'a> {
+    privacy: &'a SessionPrivacy,
+    capture: Option<&'a ControlCapture>,
+    latest_frame: &'a mut Option<CapturedFrame>,
+    capture_broken: &'a mut bool,
+    display: &'a DisplayInfo,
+    settle: Duration,
+    max_snapshot_age: Duration,
+}
+
+impl LensRefreshCtx<'_> {
+    /// Waits for `settled_since + settle` (matching `PrivacyGate`'s window-settle window),
+    /// refreshes window tracking synchronously, and captures a fresh privacy-filtered frame so
+    /// `LensSlot` matches the settled `WindowSnapshot` at dispatch time.
+    async fn refresh_settled(
+        &mut self,
+        executor: &DesktopCommandExecutor,
+        settled_since: Option<std::time::Instant>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), LensRefreshError> {
+        let due = settled_since.map(|since| since + self.settle);
+        if let Some(due) = due {
+            while let Some(remaining) = due.checked_duration_since(std::time::Instant::now()) {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel_rx) => return Err(LensRefreshError::Cancelled),
+                    _ = tokio::time::sleep(remaining) => {}
+                }
+            }
+        }
+        let Some(worker) = self.capture else {
+            return Err(LensRefreshError::Failed("App Lens requires active screen capture".into()));
+        };
+        const MAX_SETTLE_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_SETTLE_ATTEMPTS {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => return Err(LensRefreshError::Cancelled),
+                _ = self.privacy.refresh_windows() => {}
+            }
+            let taken_before = self.privacy.provider().windows_taken_at();
+            if let Some(d) = due
+                && let Some(t) = taken_before
+                && t < d
+            {
+                return Err(LensRefreshError::Failed("window tracking did not settle before App Lens click".into()));
+            }
+            match worker.capture_until(cancel_rx, None).await {
+                CaptureWait::Frame(frame) => {
+                    executor.set_picture_size(PictureSize { width: frame.width, height: frame.height });
+                    *self.latest_frame = Some(frame);
+                }
+                CaptureWait::Cancelled | CaptureWait::TimedOut => return Err(LensRefreshError::Cancelled),
+                CaptureWait::Error(err) => {
+                    *self.capture_broken = true;
+                    *self.latest_frame = None;
+                    return Err(LensRefreshError::Failed(sanitize_diagnostic_text(&err.to_string())));
+                }
+            }
+            if lens_matches_latest_snapshot(executor, self.privacy, self.display, self.max_snapshot_age) {
+                return Ok(());
+            }
+        }
+        Err(LensRefreshError::Failed("App Lens geometry did not settle before click".into()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_confirmable_step(
     executor: &DesktopCommandExecutor,
     cmd_id: &str,
-    cmd: &CommandBody,
+    step: &ControlStep,
+    initial_cmd: CommandBody,
+    initial_lens: Option<Option<(WindowRect, PictureSize)>>,
+    mut lens_refresh: Option<LensRefreshCtx<'_>>,
     cancel_rx: &mut watch::Receiver<bool>,
     confirm: Option<&ConfirmHandler>,
     simulate_confirmations: bool,
 ) -> StepExecOutcome {
+    let mut cmd = initial_cmd;
     let mut approvals = Vec::new();
     let result = loop {
         if *cancel_rx.borrow() {
             return StepExecOutcome::Cancelled;
         }
-        match executor.execute_confirmable(cmd_id, cmd, Some(cancel_rx), &approvals).await {
+        match executor.execute_confirmable(cmd_id, &cmd, Some(cancel_rx), &approvals).await {
             InputOutcome::Done(result) => break result,
             InputOutcome::Confirm(request) => {
                 if approvals.len() >= MAX_LOCAL_CONFIRMATIONS {
@@ -990,30 +1108,49 @@ async fn execute_confirmable_step(
                     emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Refused(code.to_owned()));
                     return StepExecOutcome::Denied(code.to_owned());
                 }
-                if simulate_confirmations {
-                    approvals.push(request.approve());
-                    continue;
-                }
-                emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Asked(request.gate()));
-                let Some(handler) = confirm else {
-                    let code = opendyv_platform::BlockReason::ConfirmationUnavailable.code();
-                    emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Refused(code.to_owned()));
-                    return StepExecOutcome::Denied(code.to_owned());
-                };
-                let (prompt, _) = local_confirm_prompts(&request);
-                let ask =
-                    handler(ConfirmRequest { source: ConfirmSource::Privacy, command_id: cmd_id.to_owned(), prompt });
-                let response = tokio::select! {
-                    biased;
-                    _ = wait_cancelled(cancel_rx) => return StepExecOutcome::Cancelled,
-                    response = ask => response,
-                };
-                match response {
-                    ConfirmResponse::Approved => approvals.push(request.approve()),
-                    ConfirmResponse::Denied { .. } => {
+                if !simulate_confirmations {
+                    emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Asked(request.gate()));
+                    let Some(handler) = confirm else {
+                        let code = opendyv_platform::BlockReason::ConfirmationUnavailable.code();
+                        emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Refused(code.to_owned()));
+                        return StepExecOutcome::Denied(code.to_owned());
+                    };
+                    let (prompt, _) = local_confirm_prompts(&request);
+                    let ask = handler(ConfirmRequest {
+                        source: ConfirmSource::Privacy,
+                        command_id: cmd_id.to_owned(),
+                        prompt,
+                    });
+                    let response = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(cancel_rx) => return StepExecOutcome::Cancelled,
+                        response = ask => response,
+                    };
+                    if !matches!(response, ConfirmResponse::Approved) {
                         let code = opendyv_platform::BlockReason::ConfirmationDenied.code();
                         emit_mcp_privacy_audit(&cmd.kind, PrivacyAction::Refused(code.to_owned()));
                         return StepExecOutcome::Denied(code.to_owned());
+                    }
+                }
+                approvals.push(request.approve());
+                let approved_at = std::time::Instant::now();
+                if matches!(step, ControlStep::Click { .. })
+                    && let Some(refresh) = lens_refresh.as_mut()
+                {
+                    match refresh.refresh_settled(executor, Some(approved_at), cancel_rx).await {
+                        Ok(()) => {}
+                        Err(LensRefreshError::Cancelled) => return StepExecOutcome::Cancelled,
+                        Err(LensRefreshError::Failed(err)) => return StepExecOutcome::Failed(err),
+                    }
+                    let refreshed_lens = current_lens_geometry(executor);
+                    if refreshed_lens.is_none() {
+                        match step.resolve_command(executor, refresh.latest_frame.as_ref(), refresh.display) {
+                            Ok(Some(resolved)) => cmd = resolved,
+                            Ok(None) => unreachable!("click step converts to command"),
+                            Err(err) => return StepExecOutcome::Failed(err),
+                        }
+                    } else if initial_lens != Some(refreshed_lens) {
+                        return StepExecOutcome::Failed("App Lens geometry changed during confirmation".into());
                     }
                 }
             }
@@ -1125,21 +1262,55 @@ pub(super) async fn run_control(
 
         // 3. Start optional ghost desktop or resolve the authoritative host display.
         let mut ghost_desktop: Option<SessionGhost> = None;
+        #[cfg(test)]
+        let mut active_test_ghost: Option<Arc<TestGhostHook>> = None;
         let ghost_launch: Vec<Box<[String]>>;
         let mut config: ExecutorConfig;
         if let Some(ghost) = opts.ghost.take() {
             ghost_launch = ghost.launch;
-            let Some(desktop) = start_ghost_cancellable(
-                &mut cancel_rx,
-                SessionGhost::start(ghost.size, opts.dry_run, false),
-                SessionGhost::stop,
-            )
-            .await?
-            else {
-                return Ok(());
-            };
-            config = desktop.target().executor_config(opts.dry_run);
-            ghost_desktop = Some(desktop);
+            #[cfg(test)]
+            if let Some(hook) = test_backend.as_ref().and_then(|b| b.ghost_hook.clone()) {
+                let stop_hook = Arc::clone(&hook);
+                let Some(()) =
+                    start_ghost_cancellable(&mut cancel_rx, (hook.start)(), move |()| (stop_hook.stop)()).await?
+                else {
+                    return Ok(());
+                };
+                config = ExecutorConfig {
+                    dry_run: true,
+                    display: hook.display.clone(),
+                    ghost: None,
+                    force_backend: None,
+                    privacy: None,
+                };
+                active_test_ghost = Some(hook);
+            } else {
+                let Some(desktop) = start_ghost_cancellable(
+                    &mut cancel_rx,
+                    SessionGhost::start(ghost.size, opts.dry_run, false),
+                    SessionGhost::stop,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                config = desktop.target().executor_config(opts.dry_run);
+                ghost_desktop = Some(desktop);
+            }
+            #[cfg(not(test))]
+            {
+                let Some(desktop) = start_ghost_cancellable(
+                    &mut cancel_rx,
+                    SessionGhost::start(ghost.size, opts.dry_run, false),
+                    SessionGhost::stop,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                config = desktop.target().executor_config(opts.dry_run);
+                ghost_desktop = Some(desktop);
+            }
         } else {
             ghost_launch = Vec::new();
             let effective_dry_run = injects_nothing(opts.dry_run, effective_lens.as_ref().map(|r| &r.choice));
@@ -1170,7 +1341,7 @@ pub(super) async fn run_control(
 
         let session_result: Result<()> = async {
             let fps = opts.fps.max(1);
-            let tracker = if on_desktop {
+            let tracker = if on_desktop || config.ghost.is_none() {
                 opts.privacy.tracker()
             } else {
                 #[cfg(target_os = "linux")]
@@ -1211,8 +1382,19 @@ pub(super) async fn run_control(
             if test_backend.as_ref().is_some_and(|b| b.zero_settle) {
                 input_privacy.settle = Duration::ZERO;
             }
+            let settle = input_privacy.settle;
+            let max_snapshot_age = input_privacy.max_snapshot_age;
             config.privacy = Some(input_privacy);
 
+            #[cfg(test)]
+            if let Some(hook) = active_test_ghost.as_ref() {
+                for _ in &ghost_launch {
+                    if *cancel_rx.borrow() {
+                        return Ok(());
+                    }
+                    hook.launched.fetch_add(1, Ordering::SeqCst);
+                }
+            }
             if let Some(desktop) = ghost_desktop.as_mut() {
                 for (i, argv) in ghost_launch.into_iter().enumerate() {
                     if *cancel_rx.borrow() {
@@ -1373,6 +1555,7 @@ pub(super) async fn run_control(
             // 6. Execute steps in order, stopping on first error or cancellation.
             let total = args.steps.len();
             let mut last_step_captured = false;
+            let mut last_input_at: Option<std::time::Instant> = None;
             let mut step_outcome: &'static str = "finished";
             let lens_follower = async {
                 executor.follow_lens().await;
@@ -1392,31 +1575,33 @@ pub(super) async fn run_control(
                     match step {
                         ControlStep::Key { .. } | ControlStep::Type { .. } | ControlStep::Click { .. } => {
                             last_step_captured = false;
-                            if matches!(step, ControlStep::Click { .. }) && privacy.lens().is_some() && index > 0 {
-                                tokio::select! {
-                                    biased;
-                                    _ = wait_cancelled(&mut cancel_rx) => return Err(("cancelled", String::new())),
-                                    _ = privacy.refresh_windows() => {}
-                                }
-                                let Some(worker) = capture.as_ref() else {
-                                    return Err(("error", "App Lens requires active screen capture".into()));
+                            let is_lensed_click = matches!(step, ControlStep::Click { .. }) && privacy.lens().is_some();
+                            if is_lensed_click
+                                && (index > 0
+                                    || last_input_at.is_some()
+                                    || !lens_matches_latest_snapshot(
+                                        &executor,
+                                        &privacy,
+                                        &config.display,
+                                        max_snapshot_age,
+                                    ))
+                            {
+                                let mut refresh = LensRefreshCtx {
+                                    privacy: &privacy,
+                                    capture: capture.as_ref(),
+                                    latest_frame: &mut latest_frame,
+                                    capture_broken: &mut capture_broken,
+                                    display: &config.display,
+                                    settle,
+                                    max_snapshot_age,
                                 };
-                                match worker.capture_until(&mut cancel_rx, None).await {
-                                    CaptureWait::Frame(frame) => {
-                                        executor
-                                            .set_picture_size(PictureSize { width: frame.width, height: frame.height });
-                                        latest_frame = Some(frame);
-                                    }
-                                    CaptureWait::Cancelled | CaptureWait::TimedOut => {
-                                        return Err(("cancelled", String::new()));
-                                    }
-                                    CaptureWait::Error(err) => {
-                                        capture_broken = true;
-                                        latest_frame = None;
-                                        return Err(("error", sanitize_diagnostic_text(&err.to_string())));
-                                    }
+                                match refresh.refresh_settled(&executor, last_input_at, &mut cancel_rx).await {
+                                    Ok(()) => {}
+                                    Err(LensRefreshError::Cancelled) => return Err(("cancelled", String::new())),
+                                    Err(LensRefreshError::Failed(err)) => return Err(("error", err)),
                                 }
                             }
+                            let initial_lens = is_lensed_click.then(|| current_lens_geometry(&executor));
                             let cmd = match step.resolve_command(&executor, latest_frame.as_ref(), &config.display) {
                                 Ok(Some(cmd)) => cmd,
                                 Ok(None) => unreachable!("input step converts to command"),
@@ -1432,10 +1617,22 @@ pub(super) async fn run_control(
                                 if let Some(err) = forced {
                                     StepExecOutcome::Failed(err)
                                 } else {
+                                    let refresh_ctx = is_lensed_click.then_some(LensRefreshCtx {
+                                        privacy: &privacy,
+                                        capture: capture.as_ref(),
+                                        latest_frame: &mut latest_frame,
+                                        capture_broken: &mut capture_broken,
+                                        display: &config.display,
+                                        settle,
+                                        max_snapshot_age,
+                                    });
                                     execute_confirmable_step(
                                         &executor,
                                         &cmd_id,
-                                        &cmd,
+                                        step,
+                                        cmd,
+                                        initial_lens,
+                                        refresh_ctx,
                                         &mut cancel_rx,
                                         confirm.as_ref(),
                                         opts.dry_run,
@@ -1443,6 +1640,7 @@ pub(super) async fn run_control(
                                     .await
                                 }
                             };
+                            last_input_at = Some(std::time::Instant::now());
                             match outcome {
                                 StepExecOutcome::Ok => Ok(()),
                                 StepExecOutcome::Denied(code) => Err(("denied", code)),
@@ -1585,6 +1783,16 @@ pub(super) async fn run_control(
         }
         .await;
 
+        #[cfg(test)]
+        if let Some(hook) = active_test_ghost {
+            let stop_res = (hook.stop)().await;
+            if let Err(err) = stop_res {
+                if session_result.is_ok() {
+                    return Err(anyhow!("Failed to stop ghost desktop: {err}"));
+                }
+                warn!("Failed to stop ghost desktop after control error: {err}");
+            }
+        }
         if let Some(desktop) = ghost_desktop {
             let stop_res = desktop.stop().await;
             if let Err(err) = stop_res {
