@@ -1,3 +1,5 @@
+mod control;
+
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,52 +31,79 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
 const MAX_MCP_PRIVACY_ITEMS: usize = 64;
 
-fn tools() -> Value {
-    let none = json!({"type":"object","properties":{},"additionalProperties":false});
+pub struct McpOptions {
+    pub run: RunOptions,
+    pub allow_control: bool,
+    #[cfg(test)]
+    test_control: Option<Arc<control::TestControlBackend>>,
+}
+
+impl McpOptions {
+    pub fn new(run: RunOptions, allow_control: bool) -> Self {
+        Self {
+            run,
+            allow_control,
+            #[cfg(test)]
+            test_control: None,
+        }
+    }
+}
+
+fn privacy_schema() -> Value {
     let string_list = json!({"type":"array","items":{"type":"string"},"maxItems":MAX_MCP_PRIVACY_ITEMS});
     let enable_only = json!({"type":"boolean","const":true});
-    json!({"tools":[
-        {"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
-         "inputSchema":none},
-        {"name":"opendyv_privacy_status",
+    json!({"type":"object","properties":{
+        "deny_apps":string_list,
+        "deny_titles":string_list,
+        "mask_regions":string_list,
+        "spotlight":{"type":"string"},
+        "deny_hotkeys":string_list,
+        "confirm_on_app_switch":enable_only,
+        "confirm_on_password_field":enable_only,
+        "confirm_on_terminal_type":enable_only,
+        "mask_unknown_windows":enable_only,
+        "mask_self":enable_only,
+        "redact_secret_patterns":enable_only,
+        "curtain":enable_only
+    },"additionalProperties":false})
+}
+
+fn tools(allow_control: bool) -> Value {
+    let none = json!({"type":"object","properties":{},"additionalProperties":false});
+    let privacy = privacy_schema();
+    let mut list = vec![
+        json!({"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
+         "inputSchema":none}),
+        json!({"name":"opendyv_privacy_status",
          "description":"Return a read-only sanitized summary of active privacy enforcement for this MCP server.",
          "inputSchema":none,
-         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-        {"name":"opendyv_update_check",
+         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
+        json!({"name":"opendyv_update_check",
          "description":"Look up the latest opendyv release and say how this installation updates.",
-         "inputSchema":none,"annotations":{"readOnlyHint":true,"openWorldHint":true}},
-        {"name":"opendyv_update_dismiss",
+         "inputSchema":none,"annotations":{"readOnlyHint":true,"openWorldHint":true}}),
+        json!({"name":"opendyv_update_dismiss",
          "description":"Hide the opendyv update notice on the screen overlay and in the CLI until a newer release is out.",
          "inputSchema":none,
-         "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-        {"name":"opendyv_update",
+         "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
+        json!({"name":"opendyv_update",
          "description":"Install the latest opendyv release over this standalone binary, or return the package manager's \
              update instructions. Restart the MCP server afterwards to run the new version.",
          "inputSchema":none,
-         "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
-        {"name":"skydive_task",
+         "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
+        json!({"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
                  "description":format!("The encoded Skydive event must fit in {MAX_EVENT_BYTES} bytes.")},
              "timeout_secs":{"type":"number","exclusiveMinimum":0},
-             "privacy":{"type":"object","properties":{
-                 "deny_apps":string_list,
-                 "deny_titles":string_list,
-                 "mask_regions":string_list,
-                 "spotlight":{"type":"string"},
-                 "deny_hotkeys":string_list,
-                 "confirm_on_app_switch":enable_only,
-                 "confirm_on_password_field":enable_only,
-                 "confirm_on_terminal_type":enable_only,
-                 "mask_unknown_windows":enable_only,
-                 "mask_self":enable_only,
-                 "redact_secret_patterns":enable_only,
-                 "curtain":enable_only
-             },"additionalProperties":false}
-         },"required":["prompt"],"additionalProperties":false}}
-    ]})
+             "privacy":privacy.clone()
+         },"required":["prompt"],"additionalProperties":false}}),
+    ];
+    if allow_control {
+        list.push(control::tool_schema(privacy));
+    }
+    json!({"tools": list})
 }
 
 struct TaskArgs {
@@ -266,14 +295,19 @@ impl Output {
         self.send(json!({"jsonrpc":"2.0","id":id,"result":result}));
     }
 
-    fn tool(&self, id: &Value, mut data: Value, error: bool) {
+    fn tool(&self, id: &Value, data: Value, error: bool) {
+        self.tool_with_image(id, data, None, error);
+    }
+
+    fn tool_with_image(&self, id: &Value, mut data: Value, image_png_b64: Option<String>, error: bool) {
         for creds in self.secrets.lock().unwrap().iter() {
             creds.redact_json(&mut data);
         }
-        self.result(
-            id,
-            json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":error}),
-        );
+        let mut content = vec![json!({"type":"text","text":data.to_string()})];
+        if let Some(png_b64) = image_png_b64 {
+            content.push(json!({"type":"image","data":png_b64,"mimeType":"image/png"}));
+        }
+        self.result(id, json!({"content":content,"structuredContent":data,"isError":error}));
     }
 
     fn error(&self, id: &Value, code: i32, message: &str) {
@@ -567,6 +601,39 @@ impl Active {
         });
         Self { id, stop: tx, prompts, policy_slot, privacy, job }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_control(
+        id: Value,
+        opts: RunOptions,
+        args: control::ControlArgs,
+        progress: Option<Value>,
+        elicit: bool,
+        output: Output,
+        #[cfg(test)] test_backend: Option<Arc<control::TestControlBackend>>,
+    ) -> Self {
+        let (tx, _rx) = watch::channel(None);
+        let prompts = Arc::new(Elicitation::default());
+        let policy_slot = LauncherSlot::default();
+        let confirm = (elicit && !opts.dry_run).then(|| prompts.clone().handler(output.clone()));
+        let mut privacy = opts.privacy.clone();
+        privacy.mcp_edits.extend(args.mcp_edits.iter().cloned());
+        privacy.omit_stderr_labels = true;
+        privacy.launcher_policy = Some(Arc::clone(&policy_slot));
+        let job = Box::pin(control::run_control(
+            id.clone(),
+            opts,
+            args,
+            progress,
+            confirm,
+            Arc::clone(&policy_slot),
+            tx.clone(),
+            output,
+            #[cfg(test)]
+            test_backend,
+        ));
+        Self { id, stop: tx, prompts, policy_slot, privacy, job }
+    }
 }
 
 async fn session(opts: RunOptions, hooks: SessionHooks, shutdown: Shutdown, output: Output) -> Result<()> {
@@ -848,7 +915,7 @@ impl Upkeep {
 }
 
 struct Server {
-    options: RunOptions,
+    options: McpOptions,
     output: Output,
     elicitation: Option<bool>,
     initialized: bool,
@@ -910,7 +977,7 @@ impl Server {
             }
             "ping" => output.result(id, json!({})),
             _ if !self.initialized => output.error(id, -32002, "Server not initialized"),
-            "tools/list" => output.result(id, tools()),
+            "tools/list" => output.result(id, tools(self.options.allow_control)),
             "tools/call" => {
                 let empty = json!({});
                 let args = params.get("arguments").unwrap_or(&empty);
@@ -919,7 +986,8 @@ impl Server {
                         if self.doctor.is_some() {
                             return output.error(id, -32000, "Diagnostics busy");
                         }
-                        self.doctor = Some(Box::pin(doctor(output.clone(), id.clone(), self.options.privacy.clone())));
+                        self.doctor =
+                            Some(Box::pin(doctor(output.clone(), id.clone(), self.options.run.privacy.clone())));
                     }
                     Some("opendyv_privacy_status") if args == &empty => {
                         if self.privacy_status.is_some() {
@@ -927,7 +995,7 @@ impl Server {
                         }
                         let (active_slot, privacy_options, session_active) = match &self.active {
                             Some(active) => (Some(Arc::clone(&active.policy_slot)), active.privacy.clone(), true),
-                            None => (None, self.options.privacy.clone(), false),
+                            None => (None, self.options.run.privacy.clone(), false),
                         };
                         self.privacy_status = Some(Box::pin(privacy_status(
                             output.clone(),
@@ -935,7 +1003,7 @@ impl Server {
                             active_slot,
                             privacy_options,
                             session_active,
-                            self.options.dry_run,
+                            self.options.run.dry_run,
                         )));
                     }
                     Some(name @ ("opendyv_update_check" | "opendyv_update")) if args == &empty => {
@@ -963,12 +1031,32 @@ impl Server {
                         let progress = params["_meta"].get("progressToken").filter(|t| t.is_string() || t.is_number());
                         self.active = Some(Active::start(
                             id.clone(),
-                            self.options.clone(),
+                            self.options.run.clone(),
                             args,
                             progress.cloned(),
                             self.elicitation == Some(true),
                             output.clone(),
                             runner,
+                        ));
+                    }
+                    Some("control") if self.options.allow_control => {
+                        let args = match control::ControlArgs::parse(args) {
+                            Ok(args) => args,
+                            Err(msg) => return output.error(id, -32602, msg),
+                        };
+                        if self.active.is_some() {
+                            return output.error(id, -32000, "Session busy");
+                        }
+                        let progress = params["_meta"].get("progressToken").filter(|t| t.is_string() || t.is_number());
+                        self.active = Some(Active::start_control(
+                            id.clone(),
+                            self.options.run.clone(),
+                            args,
+                            progress.cloned(),
+                            self.elicitation == Some(true),
+                            output.clone(),
+                            #[cfg(test)]
+                            self.options.test_control.clone(),
                         ));
                     }
                     _ => output.error(id, -32602, "Unknown tool or invalid arguments"),
@@ -979,8 +1067,8 @@ impl Server {
     }
 }
 
-async fn serve<F: Future<Output = Result<()>> + 'static>(
-    options: RunOptions,
+async fn serve_options<F: Future<Output = Result<()>> + 'static>(
+    options: McpOptions,
     mut input: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
@@ -1078,9 +1166,19 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: 
     }
 }
 
-pub async fn run(opts: RunOptions) -> Result<()> {
+#[cfg(test)]
+async fn serve<F: Future<Output = Result<()>> + 'static>(
+    options: RunOptions,
+    input: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
+) -> Result<()> {
+    serve_options(McpOptions::new(options, false), input, writer, runner).await
+}
+
+pub async fn run(opts: McpOptions) -> Result<()> {
     check::refresh_in_background();
-    serve(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
+    serve_options(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
 }
 
 #[cfg(test)]

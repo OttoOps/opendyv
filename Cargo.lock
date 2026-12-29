@@ -3304,9 +3304,11 @@ name = "opendyv-app"
 version = "0.47.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "directories",
  "eframe",
+ "fast_image_resize",
  "flate2",
  "libc",
  "opendyv-auth",
@@ -3314,6 +3316,7 @@ dependencies = [
  "opendyv-platform",
  "opendyv-protocol",
  "opendyv-transceiver",
+ "png",
  "reqwest",
  "same-file",
  "semver",

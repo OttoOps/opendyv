@@ -107,42 +107,63 @@ starting state before trying again.
 A client registered for [live MCP tasks](cli.md#opendyv-mcp) can start
 desktop sessions as your OS user. Choose a client you trust to ask you
 about confirmations. Skydive can run commands without asking for a
-confirmation, and the client can send status text and diagnostics to its
-model provider.
+confirmation, and the client can send status text, diagnostics, and (when
+started with `--allow-control`) returned PNG screenshots to its model
+provider.
 
-1. You set the input mode, media flags, privacy flags and endpoints when you
-   start the server. Every session applies your persisted privacy profile and
-   the server's CLI privacy locks. The task accepts only `prompt`,
-   `timeout_secs` and optional restrict-only session `privacy` additions. Tool
-   arguments and prompts can't change the mode, redirect credentials, persist
-   edits, or weaken, disable or remove any local privacy rule or CLI lock.
-2. For a live Skydive `confirm` or a local `--confirm-on-*` privacy gate, the
-   client must declare elicitation support and return `accept` with `approve`
-   set to the boolean `true` for that request. Approval defaults to false. The
-   client is responsible for asking you. Local privacy confirmation prompts
-   omit app names and window titles. A tool argument or result can't approve an
-   action. Dry runs simulate approval unless Skydive cancels the request or a
-   safety check blocks it, while still enforcing non-confirmation privacy
-   blocks.
+1. You set the input mode, media flags, `--allow-control`, privacy flags and
+   endpoints when you start the server. Every `skydive_task` and `control`
+   session applies your persisted privacy profile and the server's CLI privacy
+   locks. `skydive_task` accepts only `prompt`, `timeout_secs` and optional
+   restrict-only session `privacy` additions. `control` is exposed only when
+   started with `--allow-control` and accepts only `steps` (1 to 50 items),
+   optional `timeout_secs` and optional restrict-only session `privacy`
+   additions. Tool arguments and prompts can't enable `control`, change the
+   mode, redirect credentials, persist edits, or weaken, disable or remove any
+   local privacy rule or CLI lock.
+2. For a live Skydive `confirm` or a local `--confirm-on-*` privacy gate (in
+   both `skydive_task` and `control`), the client must declare elicitation
+   support and return `accept` with `approve` set to the boolean `true` for
+   that request. Approval defaults to false. The client is responsible for
+   asking you. Local privacy confirmation prompts omit app names and window
+   titles. A tool argument or result can't approve an action. Dry runs
+   simulate approval unless Skydive cancels the request or a safety check
+   blocks it, while still enforcing non-confirmation privacy blocks.
 3. MCP uses stdin and stdout only. There's no TCP or HTTP listener for MCP.
-   Skydive sessions still use the network.
+   Skydive sessions use the network directly. `control` opens no Skydive
+   network connection, though the MCP client can still send returned step
+   results and screenshots over the network to its model provider.
 4. Before writing an MCP message, opendyv redacts the access token and
    account ID from resolved credentials and the environment. This includes
    errors, progress, confirmation requests and both forms of the tool result.
-5. MCP never returns screen frames. Skydive still receives video unless
-   you pass `--no-video`, even in a dry run.
+   `control` omits typed text from per-step lines, progress messages and logs.
+5. By default, MCP exposes no `control` tool and never returns screen frames.
+   Skydive still receives video during `skydive_task` unless you pass
+   `--no-video`, even in a dry run. Starting the server with
+   `--allow-control` opens an explicit disclosure boundary. `control` returns
+   a base64 `image/png` of the captured display or App Lens crop unless
+   `--no-video` is set, and the MCP client may forward that image to its model
+   provider or save it in transcripts. Every `control` frame passes through
+   the same pre-encoder privacy masker (`MaskStage`) before PNG encoding, and
+   `wait_still` compares post-redaction frames so changes inside masked areas
+   cannot leak timing signals. Unusable preferences, missing required privacy
+   sources, non-authoritative display layouts, or `wait_still` under
+   `--no-video` fail closed before sending input and return no PNG. See
+   [ADR-0028](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0028-opt-in-local-mcp-control.md).
 6. The server leaves the microphone and playback off unless you opt in
    with `--audio`.
-7. Each server process allows one active task. Separate processes can
+7. Each server process allows one active desktop session at a time, so
+   `skydive_task` and `control` are mutually exclusive. Separate processes can
    still act on the same desktop.
 8. Wayland sessions use the same ScreenCast and RemoteDesktop portal
    consent prompts as other sessions when those portals handle capture
    and input. [Other input backends](#input-consent-on-wayland) can work
    without a portal prompt.
 9. Cancellation, timeout, idle finish and stdin EOF follow the same
-   shutdown path as `/quit`. The runner interrupts the current command,
-   releases held keys and buttons, and stops capture and audio before the
-   server exits or accepts another task.
+   shutdown path as `/quit`. The runner interrupts active commands, waits,
+   `wait_still` polling, capture and elicitation, skips later steps, releases
+   held keys and buttons, and stops capture, audio and any ghost desktop
+   before the server exits or accepts another session.
 10. The client can replace the binary that runs the server.
     `opendyv_update` installs only the latest stable release, after the
     same checksum, provenance and version checks as `opendyv update`, and

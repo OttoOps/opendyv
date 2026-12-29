@@ -226,6 +226,8 @@ struct McpArgs {
     idle_finish: Option<u32>,
     #[arg(long, value_name = "FILE", help = "Send this file's text to Skydive as standing context for every task")]
     context_file: Option<std::path::PathBuf>,
+    #[arg(long, help = "Enable the local control MCP tool, returning a privacy-filtered desktop PNG to the caller")]
+    allow_control: bool,
     #[command(flatten)]
     privacy: privacy_args::PrivacyArgs,
     #[command(flatten)]
@@ -343,6 +345,13 @@ impl From<McpArgs> for RunOptions {
         options.privacy.cli = args.privacy.cli_privacy();
         options.privacy.lens = args.lens.choice();
         options
+    }
+}
+
+impl From<McpArgs> for mcp::McpOptions {
+    fn from(args: McpArgs) -> Self {
+        let allow_control = args.allow_control;
+        Self::new(args.into(), allow_control)
     }
 }
 
