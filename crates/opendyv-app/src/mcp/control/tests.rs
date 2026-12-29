@@ -159,6 +159,7 @@ fn with_synthetic_frames(
         zero_settle: true,
         started: Some(Arc::clone(&started)),
         captured_count: Some(Arc::clone(&captured)),
+        ..Default::default()
     }));
     (opts, started, captured)
 }
@@ -259,10 +260,14 @@ async fn validates_1_to_50_steps_before_starting_or_sending_input() {
             json!({"steps":[{"kind":"type","text":"a".repeat(MAX_TEXT_BYTES + 1)}]}),
             json!({"steps":[{"kind":"type","text":"ok","extra":1}]}),
             json!({"steps":[{"kind":"click","x":10}]}),
-            json!({"steps":[{"kind":"click","x":-1,"y":10}]}),
-            json!({"steps":[{"kind":"click","x":10,"y":1_000_001}]}),
-            json!({"steps":[{"kind":"click","x":10,"y":10,"button":"side"}]}),
-            json!({"steps":[{"kind":"click","x":10,"y":10,"action":"quadruple"}]}),
+            json!({"steps":[{"kind":"click","x":10,"y":10}]}),
+            json!({"steps":[{"kind":"click","coordinates":"other","x":10,"y":10}]}),
+            json!({"steps":[{"kind":"click","coordinates":"normalized","x":1.5,"y":0.5}]}),
+            json!({"steps":[{"kind":"click","coordinates":"normalized","x":0.5,"y":-0.1}]}),
+            json!({"steps":[{"kind":"click","coordinates":"pixels","x":-1,"y":10}]}),
+            json!({"steps":[{"kind":"click","coordinates":"pixels","x":10,"y":1_000_001}]}),
+            json!({"steps":[{"kind":"click","coordinates":"pixels","x":10,"y":10,"button":"side"}]}),
+            json!({"steps":[{"kind":"click","coordinates":"pixels","x":10,"y":10,"action":"quadruple"}]}),
             json!({"steps":[{"kind":"wait","ms":0}]}),
             json!({"steps":[{"kind":"wait","ms":30_001}]}),
             json!({"steps":[{"kind":"wait","ms":1.5}]}),
@@ -295,9 +300,9 @@ async fn validates_1_to_50_steps_before_starting_or_sending_input() {
             json!({"kind":"key","key":"ctrl+alt+t"}),
             json!({"kind":"key","key":"ctrl+plus"}),
             json!({"kind":"type","text":"date"}),
-            json!({"kind":"click","x":100,"y":50,"button":"left","action":"single"}),
-            json!({"kind":"click","x":0.5,"y":0.5,"button":"right","action":"double"}),
-            json!({"kind":"click","x":10,"y":10,"button":"middle","action":"triple"}),
+            json!({"kind":"click","coordinates":"pixels","x":100,"y":50,"button":"left","action":"single"}),
+            json!({"kind":"click","coordinates":"normalized","x":0.5,"y":0.5,"button":"right","action":"double"}),
+            json!({"kind":"click","coordinates":"pixels","x":10,"y":10,"button":"middle","action":"triple"}),
         ];
         while fifty.len() < 50 {
             fifty.push(json!({"kind":"wait","ms":1}));
@@ -569,7 +574,7 @@ async fn refuses_unsafe_configurations_and_no_video_wait_still_before_input() {
             handshake(&mut client, &mut lines, false).await;
             send(
                 &mut client,
-                json!({"id":2,"method":"tools/call","params":{"name":"control","arguments":{"steps":[{"kind":"click","x":10,"y":10}]}}}),
+                json!({"id":2,"method":"tools/call","params":{"name":"control","arguments":{"steps":[{"kind":"click","coordinates":"pixels","x":10,"y":10}]}}}),
             )
             .await;
             let resp = read(&mut lines).await;
@@ -613,8 +618,8 @@ async fn synthetic_pixels_enforce_region_spotlight_window_curtain_and_lens_masks
                         "name": "control",
                         "arguments": {
                             "steps": [
-                                {"kind": "click", "x": 240, "y": 90},
-                                {"kind": "click", "x": 40, "y": 90}
+                                {"kind": "click", "coordinates": "pixels", "x": 240, "y": 90},
+                                {"kind": "click", "coordinates": "pixels", "x": 40, "y": 90}
                             ]
                         }
                     }
@@ -664,7 +669,7 @@ async fn synthetic_pixels_enforce_region_spotlight_window_curtain_and_lens_masks
                     "method": "tools/call",
                     "params": {
                         "name": "control",
-                        "arguments": {"steps": [{"kind": "click", "x": 40, "y": 90}]}
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 40, "y": 90}]}
                     }
                 }),
             )
@@ -710,8 +715,8 @@ async fn synthetic_pixels_enforce_region_spotlight_window_curtain_and_lens_masks
                         "name": "control",
                         "arguments": {
                             "steps": [
-                                {"kind": "click", "x": 200, "y": 80},
-                                {"kind": "click", "x": 60, "y": 60}
+                                {"kind": "click", "coordinates": "pixels", "x": 200, "y": 80},
+                                {"kind": "click", "coordinates": "pixels", "x": 60, "y": 60}
                             ]
                         }
                     }
@@ -804,7 +809,7 @@ async fn synthetic_pixels_enforce_region_spotlight_window_curtain_and_lens_masks
                     "method": "tools/call",
                     "params": {
                         "name": "control",
-                        "arguments": {"steps": [{"kind": "click", "x": 50, "y": 50}]}
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 50, "y": 50}]}
                     }
                 }),
             )
@@ -1382,7 +1387,7 @@ async fn control_isolates_mcp_privacy_between_calls_cancels_elicitation_and_fail
                         "arguments": {
                             "steps": [
                                 {"kind": "type", "text": "echo ok"},
-                                {"kind": "click", "x": 200, "y": 90}
+                                {"kind": "click", "coordinates": "pixels", "x": 200, "y": 90}
                             ]
                         }
                     }
@@ -1428,6 +1433,520 @@ async fn control_isolates_mcp_privacy_between_calls_cancels_elicitation_and_fail
             assert_eq!(resp["result"]["isError"], true);
             assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1);
             assert_eq!(resp["result"]["structuredContent"]["executed_steps"], 0);
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn type_errors_never_echo_typed_text_on_preflight_or_execution() {
+    let display = synthetic_display(320, 180);
+
+    // 1. Preflight validation error from backend (e.g. Wayland EIS unreachable character) must not echo text.
+    {
+        let mut opts = mcp_options(&["--allow-control", "--dry-run", "--no-video"]);
+        opts.run.privacy.preferences = Some(Preferences::default());
+        let disp = display.clone();
+        opts.test_control = Some(Arc::new(TestControlBackend {
+            display: Some(Arc::new(move |_, _| Ok((None, disp.clone())))),
+            validate_text: Some(Arc::new(|text| {
+                Err(PlatformError::Input(format!("key '§' is not reachable in active XKB layout group 0 ({text})")))
+            })),
+            force_executor_dry_run: true,
+            zero_settle: true,
+            ..Default::default()
+        }));
+        let (mut client, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "key", "key": "a"},
+                                {"kind": "type", "text": "SECRET_PREFLIGHT_§_99"}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let raw = timeout(WAIT, lines.next_line()).await.unwrap().unwrap().unwrap();
+            assert!(!raw.contains("SECRET_PREFLIGHT") && !raw.contains('§'), "preflight error echoed text: {raw}");
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error");
+            assert_eq!(data["executed_steps"], 0, "preflight failure must stop before step 0");
+            assert_eq!(data["error"], "cannot type requested text on this input backend");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 2. Execution failure on a `type` step must return a fixed text-independent error and stop before step 2.
+    {
+        let mut opts = mcp_options(&["--allow-control", "--dry-run", "--no-video"]);
+        opts.run.privacy.preferences = Some(Preferences::default());
+        let disp = display.clone();
+        opts.test_control = Some(Arc::new(TestControlBackend {
+            display: Some(Arc::new(move |_, _| Ok((None, disp.clone())))),
+            fail_execute: Some(Arc::new(|cmd| {
+                if cmd.kind == CommandKind::Text {
+                    Some(format!(
+                        "cannot type unshifted character 'X' literally while Shift is held ({})",
+                        cmd.text.as_deref().unwrap_or_default()
+                    ))
+                } else {
+                    None
+                }
+            })),
+            force_executor_dry_run: true,
+            zero_settle: true,
+            ..Default::default()
+        }));
+        let (mut client, input) = duplex(8192);
+        let (output, response) = duplex(8192);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "type", "text": "SECRET_EXEC_TOKEN_42"},
+                                {"kind": "key", "key": "Return"}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let raw = timeout(WAIT, lines.next_line()).await.unwrap().unwrap().unwrap();
+            assert!(
+                !raw.contains("SECRET_EXEC_TOKEN_42") && !raw.contains("unshifted character"),
+                "type execution error echoed text: {raw}"
+            );
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error");
+            assert_eq!(data["executed_steps"], 1);
+            assert_eq!(data["steps"][0]["error"], "text input failed");
+            assert_eq!(data["steps"][0]["line"], "1. type: failed (text input failed)");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn click_coordinates_disambiguate_origin_pixels_from_normalized_and_validate_bounds() {
+    let display = synthetic_display(320, 180);
+
+    // 1. Both video and --no-video resolve pixel (1, 1) inside top-left spotlight (0,0,0.1,0.1),
+    //    while normalized (1, 1) resolves to bottom-right and is refused with outside_geofence.
+    for no_video in [false, true] {
+        let flags: Vec<&str> = if no_video {
+            vec!["--allow-control", "--dry-run", "--no-video", "--spotlight", "0,0,0.1,0.1"]
+        } else {
+            vec!["--allow-control", "--dry-run", "--spotlight", "0,0,0.1,0.1"]
+        };
+        let frames = if no_video { vec![] } else { vec![solid_rgba(320, 180, GREEN); 4] };
+        let (opts, _, _) = with_synthetic_frames(mcp_options(&flags), display.clone(), frames, true);
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            // Origin-adjacent pixel clicks all land in top-left spotlight and succeed.
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "click", "coordinates": "pixels", "x": 0, "y": 0},
+                                {"kind": "click", "coordinates": "pixels", "x": 1, "y": 1},
+                                {"kind": "click", "coordinates": "pixels", "x": 0, "y": 1},
+                                {"kind": "click", "coordinates": "pixels", "x": 1, "y": 0}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let ok = read(&mut lines).await;
+            assert_eq!(ok["result"]["isError"], false, "no_video={no_video}: {ok}");
+            assert_eq!(ok["result"]["structuredContent"]["executed_steps"], 4);
+
+            // Explicit normalized (1, 1) targets the far corner and is blocked by the top-left spotlight.
+            send(
+                &mut client,
+                json!({
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [{"kind": "click", "coordinates": "normalized", "x": 1, "y": 1}]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let denied = read(&mut lines).await;
+            assert_eq!(denied["result"]["isError"], true, "no_video={no_video}: {denied}");
+            assert_eq!(denied["result"]["structuredContent"]["steps"][0]["error"], "outside_geofence");
+
+            // Out-of-bounds pixel (320, 10) or (10, 180) fails before executing step 0.
+            for (req_id, x, y) in [(4, 320, 10), (5, 10, 180)] {
+                send(
+                    &mut client,
+                    json!({
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "control",
+                            "arguments": {
+                                "steps": [
+                                    {"kind": "key", "key": "a"},
+                                    {"kind": "click", "coordinates": "pixels", "x": x, "y": y}
+                                ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+                let oob = read(&mut lines).await;
+                assert_eq!(oob["result"]["isError"], true, "no_video={no_video}: {oob}");
+                let data = &oob["result"]["structuredContent"];
+                assert_eq!(data["outcome"], "error");
+                assert_eq!(data["executed_steps"], 0, "out-of-bounds pixel click must fail before step 0");
+                assert!(data["error"].as_str().unwrap().contains("320x180"), "{data}");
+            }
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 2. Downscaled picture (640x360 display, --max-width 320 -> 320x180 PNG) validates pixel bounds
+    //    against the 320x180 PNG and maps (1, 1) to top-left rather than bottom-right.
+    {
+        let big = synthetic_display(640, 360);
+        let (opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run", "--max-width", "320", "--spotlight", "0,0,0.1,0.1"]),
+            big,
+            vec![solid_rgba(640, 360, GREEN); 4],
+            true,
+        );
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 1, "y": 1}]}
+                    }
+                }),
+            )
+            .await;
+            let ok = read(&mut lines).await;
+            assert_eq!(ok["result"]["isError"], false, "{ok}");
+
+            send(
+                &mut client,
+                json!({
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 320, "y": 10}]}
+                    }
+                }),
+            )
+            .await;
+            let oob = read(&mut lines).await;
+            assert_eq!(oob["result"]["isError"], true);
+            assert!(oob["result"]["structuredContent"]["error"].as_str().unwrap().contains("320x180"));
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 3. App Lens (140x140 at (160, 20) on 320x180) resolves pixel (1, 1) to unmasked (161, 21),
+    //    normalized (1, 1) to masked (299, 159), and rejects pixel (140, 10) as out of bounds.
+    {
+        let frame = box_rgba(320, 180, MAGENTA, (160, 20, 300, 160), GREEN);
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&[
+                "--allow-control",
+                "--dry-run",
+                "--app-lens",
+                "org.example.Editor",
+                "--mask-region",
+                "0.8,0,0.2,1",
+            ]),
+            display.clone(),
+            vec![frame; 6],
+            true,
+        );
+        opts.run.privacy.test_tracker = Some(TestTracker::new(|| {
+            Ok(Box::new(StaticTracker(vec![synthetic_window(
+                1,
+                "org.example.Editor",
+                "Notes",
+                (160, 20, 140, 140),
+                true,
+            )])))
+        }));
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 1, "y": 1}]}
+                    }
+                }),
+            )
+            .await;
+            let ok = read(&mut lines).await;
+            assert_eq!(ok["result"]["isError"], false, "lens pixel (1,1) should land at unmasked (161,21): {ok}");
+
+            send(
+                &mut client,
+                json!({
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "normalized", "x": 1, "y": 1}]}
+                    }
+                }),
+            )
+            .await;
+            let masked = read(&mut lines).await;
+            assert_eq!(masked["result"]["structuredContent"]["steps"][0]["error"], "masked_region");
+
+            send(
+                &mut client,
+                json!({
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "click", "coordinates": "pixels", "x": 140, "y": 10}]}
+                    }
+                }),
+            )
+            .await;
+            let oob = read(&mut lines).await;
+            assert_eq!(oob["result"]["isError"], true);
+            assert!(
+                oob["result"]["structuredContent"]["steps"][0]["error"].as_str().unwrap().contains("140x140"),
+                "{oob}"
+            );
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wait_still_enforces_timeout_on_stalled_and_late_identical_captures() {
+    let display = synthetic_display(320, 180);
+
+    // 1. Stalled capture during polling (simulating 5s PipeWire wait) aborts at timeout_ms and does not succeed.
+    {
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run"]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 6],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        backend.capture_delay = Some(Arc::new(|idx, cancel| {
+            if idx >= 2 {
+                for _ in 0..500 {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            let start = Instant::now();
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "wait_still", "quiet_ms": 40, "timeout_ms": 80},
+                                {"kind": "key", "key": "Return"}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "stalled capture exceeded timeout: {:?}",
+                start.elapsed()
+            );
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error");
+            assert_eq!(data["executed_steps"], 1);
+            assert!(data["steps"][0]["error"].as_str().unwrap().contains("80 ms"), "{data}");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 2. A delayed identical frame arriving past timeout_ms must still time out, never report success.
+    {
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run"]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 6],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        backend.capture_delay = Some(Arc::new(|idx, _| {
+            if idx == 2 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "wait_still", "quiet_ms": 30, "timeout_ms": 60}]}
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            assert_eq!(resp["result"]["isError"], true, "late identical frame must not pass wait_still: {resp}");
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error");
+            assert!(data["steps"][0]["error"].as_str().unwrap().contains("60 ms"), "{data}");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 3. Stalled capture during the baseline capture of wait_still bounds cleanly and omits stale PNG.
+    {
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run"]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 6],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        backend.capture_delay = Some(Arc::new(|idx, cancel| {
+            if idx >= 1 {
+                for _ in 0..500 {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            let start = Instant::now();
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {"steps": [{"kind": "wait_still", "quiet_ms": 40, "timeout_ms": 80}]}
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            assert!(start.elapsed() < Duration::from_secs(2), "baseline stall exceeded timeout: {:?}", start.elapsed());
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1, "baseline timeout must omit stale PNG");
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error");
+            assert!(data["steps"][0]["error"].as_str().unwrap().contains("80 ms"), "{data}");
             drop(client);
         };
         let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();

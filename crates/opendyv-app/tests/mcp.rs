@@ -952,7 +952,7 @@ async fn allow_control_stdio_validates_enforces_privacy_no_video_exclusivity_and
                         "steps": [
                             {"kind": "key", "key": "ctrl+alt+t"},
                             {"kind": "type", "text": "SYNTHETIC_CONTROL_SECRET"},
-                            {"kind": "click", "x": 0.75, "y": 0.5},
+                            {"kind": "click", "coordinates": "normalized", "x": 0.75, "y": 0.5},
                             {"kind": "wait", "ms": 5}
                         ]
                     }

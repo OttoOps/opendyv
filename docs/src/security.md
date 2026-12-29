@@ -136,7 +136,8 @@ provider.
 4. Before writing an MCP message, opendyv redacts the access token and
    account ID from resolved credentials and the environment. This includes
    errors, progress, confirmation requests and both forms of the tool result.
-   `control` omits typed text from per-step lines, progress messages and logs.
+   `control` omits typed text from per-step lines, error messages, progress
+   messages and logs.
 5. By default, MCP exposes no `control` tool and never returns screen frames.
    Skydive still receives video during `skydive_task` unless you pass
    `--no-video`, even in a dry run. Starting the server with

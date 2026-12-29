@@ -1131,7 +1131,7 @@ and adding `--allow-control` adds `control`.
 | --- | --- | --- |
 | `key` | `key` (string, 1 to 256 bytes) | Press one key (`Return`, `Escape`, `a`) or a `+`-separated chord (`ctrl+alt+t`). |
 | `type` | `text` (string, 1 to 4096 bytes, no NUL) | Type text locally without echoing it in results or logs. |
-| `click` | `x`, `y` (numbers `0..=1000000`), optional `button` (`left`, `right`, `middle`), optional `action` (`single`, `double`, `triple`) | Click at picture pixel coordinates matching the returned PNG (or display coordinates under `--no-video`), or normalized `0..=1` fractions. |
+| `click` | `coordinates` (`pixels` or `normalized`), `x`, `y` (`0..=1000000` for `pixels`, `0..=1` for `normalized`), optional `button` (`left`, `right`, `middle`), optional `action` (`single`, `double`, `triple`) | Click at explicit pixel coordinates within `[0, width) x [0, height)` of the returned PNG (or active App Lens frame, or display under `--no-video`), or normalized `0..=1` fractions. Out-of-bounds pixels are rejected before clicking. |
 | `wait` | `ms` (integer `1..=30000`) | Pause for `ms` milliseconds. |
 | `wait_still` | optional `quiet_ms` (integer `1..=10000`, default `300`), optional `timeout_ms` (integer `1..=30000`, default `5000`, at least `quiet_ms`) | Poll privacy-filtered frames until consecutive frames match for `quiet_ms`, or fail if `timeout_ms` elapses. |
 

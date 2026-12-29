@@ -46,8 +46,11 @@ frame would re-trigger Wayland ScreenCast portal prompts during polling.
 - Each step carries `"kind"` set to `key`, `type`, `click`, `wait`, or
   `wait_still`. The server validates the entire list before initializing
   input or capture, stops on the first failure, and returns per-step status
-  lines and structured results. Typed text is never echoed in step lines,
-  progress messages, or logs.
+  lines and structured results. `click` requires an explicit `coordinates`
+  mode (`pixels` or `normalized`), validates pixel bounds against the active
+  target dimensions before clicking, and maps pixels unambiguously even near
+  `(0, 0)` and `(1, 1)`. Typed text is never echoed in step lines, error
+  messages, progress messages, or logs.
 - `control` shares the server's single active session slot with
   `skydive_task`. A second `control` or `skydive_task` call receives a
   `Session busy` error until the active session finishes cleanup.
@@ -74,10 +77,11 @@ frame would re-trigger Wayland ScreenCast portal prompts during polling.
   frame verifies display identity, populates `FrameMask`, initializes any
   App Lens crop, and aligns `DesktopCommandExecutor` coordinates with the
   returned PNG dimensions.
-- `wait_still` compares consecutive post-redaction RGB frames until they
-  stay identical for `quiet_ms` (default 300 ms) within `timeout_ms`
-  (default 5000 ms). Comparing masked frames prevents animations behind a
-  privacy mask or curtain from leaking timing changes.
+- `wait_still` bounds every capture attempt by `timeout_ms` (default 5000 ms)
+  and compares consecutive post-redaction RGB frames until they stay identical
+  for `quiet_ms` (default 300 ms) before the deadline elapses. Comparing
+  masked frames prevents animations behind a privacy mask or curtain from
+  leaking timing changes.
 - After the steps run, `control` encodes the final post-redaction RGB frame
   as `image/png` in a base64 MCP image content block alongside the JSON text
   and `structuredContent` summary.
