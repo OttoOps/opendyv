@@ -842,3 +842,203 @@ async fn mcp_rejects_conflicting_spotlight_and_unusable_preferences_fail_closed(
     peer.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn allow_control_stdio_validates_enforces_privacy_no_video_exclusivity_and_cancel() {
+    use tokio::io::AsyncReadExt;
+
+    let config_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(config_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let peer = MockPeer::new();
+    let server =
+        MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+        .args([
+            "mcp",
+            "--allow-control",
+            "--dry-run",
+            "--no-video",
+            "--no-ice-servers",
+            "--signaling-url",
+            &server.signaling_url(),
+            "--deny-hotkeys",
+            "ctrl+q",
+            "--mask-region",
+            "0,0,0.25,1:CliZone",
+        ])
+        .env("OPENDYV_CONFIG_DIR", config_dir.path())
+        .env("OPENDYV_ACCESS_TOKEN", TOKEN)
+        .env("OPENDYV_ACCOUNT_ID", ACCOUNT)
+        .env_remove("MYDIVE_ACCESS_TOKEN")
+        .env_remove("MYDIVE_ACCOUNT_ID")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_SESSION_TYPE")
+        .env("RUST_LOG", "warn")
+        .env("OPENDYV_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let mut stdout_log = Vec::<String>::new();
+
+    let send_msg = async |stdin: &mut tokio::process::ChildStdin, mut message: Value| {
+        message["jsonrpc"] = json!("2.0");
+        stdin.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+    };
+    let read_msg = async |lines: &mut Lines<BufReader<ChildStdout>>, log: &mut Vec<String>| -> Value {
+        let line = timeout(WAIT, lines.next_line()).await.unwrap().unwrap().expect("unexpected MCP EOF");
+        assert!(!line.contains(TOKEN) && !line.contains(ACCOUNT), "{line}");
+        assert!(!line.contains(r#""image""#) && !line.contains("image/png"), "--no-video emitted image: {line}");
+        log.push(line.clone());
+        serde_json::from_str(&line).unwrap()
+    };
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        send_msg(
+            stdin,
+            json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+        )
+        .await;
+        assert_eq!(read_msg(&mut lines, &mut stdout_log).await["id"], 1);
+        send_msg(stdin, json!({"method":"notifications/initialized"})).await;
+
+        // tools/list includes control alongside the six default tools.
+        send_msg(stdin, json!({"id":2,"method":"tools/list"})).await;
+        let list = read_msg(&mut lines, &mut stdout_log).await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|t| t["name"] == "control"));
+
+        // Invalid steps are rejected before input.
+        send_msg(stdin, json!({"id":3,"method":"tools/call","params":{"name":"control","arguments":{"steps":[]}}}))
+            .await;
+        assert_eq!(read_msg(&mut lines, &mut stdout_log).await["error"]["code"], -32602);
+
+        // wait_still under --no-video refuses before executing step 0.
+        send_msg(
+            stdin,
+            json!({"id":4,"method":"tools/call","params":{"name":"control","arguments":{"steps":[{"kind":"key","key":"a"},{"kind":"wait_still"}]}}}),
+        )
+        .await;
+        let refused = read_msg(&mut lines, &mut stdout_log).await;
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(refused["result"]["structuredContent"]["executed_steps"], 0);
+
+        // Valid dry-run steps execute locally without touching Skydive.
+        send_msg(
+            stdin,
+            json!({
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "control",
+                    "arguments": {
+                        "steps": [
+                            {"kind": "key", "key": "ctrl+alt+t"},
+                            {"kind": "type", "text": "SYNTHETIC_CONTROL_SECRET"},
+                            {"kind": "click", "x": 0.75, "y": 0.5},
+                            {"kind": "wait", "ms": 5}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        let ok = read_msg(&mut lines, &mut stdout_log).await;
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
+        assert_eq!(ok["result"]["structuredContent"]["outcome"], "finished");
+        assert_eq!(ok["result"]["structuredContent"]["executed_steps"], 4);
+        assert_eq!(peer.observation().answered, 0, "control must not open a Skydive session");
+
+        // First-error stop on CLI-locked denied hotkey.
+        send_msg(
+            stdin,
+            json!({
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "control",
+                    "arguments": {
+                        "steps": [
+                            {"kind": "key", "key": "Return"},
+                            {"kind": "key", "key": "ctrl+q"},
+                            {"kind": "key", "key": "a"}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        let denied = read_msg(&mut lines, &mut stdout_log).await;
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(denied["result"]["structuredContent"]["outcome"], "denied");
+        assert_eq!(denied["result"]["structuredContent"]["executed_steps"], 2);
+        assert_eq!(denied["result"]["structuredContent"]["steps"][1]["error"], "denied_hotkey");
+
+        // Exclusivity with skydive_task and cancellation during wait.
+        send_msg(
+            stdin,
+            json!({
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "control",
+                    "arguments": {"steps": [{"kind": "wait", "ms": 30000}, {"kind": "key", "key": "a"}]},
+                    "_meta": {"progressToken": "p"}
+                }
+            }),
+        )
+        .await;
+        loop {
+            let msg = read_msg(&mut lines, &mut stdout_log).await;
+            if msg["method"] == "notifications/progress" {
+                break;
+            }
+        }
+        send_msg(
+            stdin,
+            json!({"id":8,"method":"tools/call","params":{"name":"skydive_task","arguments":{"prompt":"busy"}}}),
+        )
+        .await;
+        assert_eq!(read_msg(&mut lines, &mut stdout_log).await["error"]["message"], "Session busy");
+        send_msg(stdin, json!({"method":"notifications/cancelled","params":{"requestId":7}})).await;
+        let cancelled = loop {
+            let msg = read_msg(&mut lines, &mut stdout_log).await;
+            if msg["id"] == 7 {
+                break msg;
+            }
+        };
+        assert_eq!(cancelled["result"]["structuredContent"]["outcome"], "cancelled");
+        assert_eq!(cancelled["result"]["structuredContent"]["executed_steps"], 0);
+        assert_eq!(peer.observation().answered, 0);
+    }
+
+    drop(child.stdin.take());
+    assert!(timeout(WAIT, child.wait()).await.unwrap().unwrap().success());
+    let stderr = stderr_task.await.unwrap();
+    let stdout = stdout_log.join("\n");
+    for forbidden in [TOKEN, ACCOUNT, "SYNTHETIC_CONTROL_SECRET", "CliZone"] {
+        assert!(!stdout.contains(forbidden), "stdout leaked {forbidden:?}: {stdout}");
+        assert!(!stderr.contains(forbidden), "stderr leaked {forbidden:?}: {stderr}");
+    }
+    assert!(stderr.contains("[privacy] refused hotkey: denied_hotkey\n"), "{stderr}");
+
+    peer.shutdown().await;
+    server.shutdown().await;
+}

@@ -1054,6 +1054,15 @@ no positional argument. Audio defaults to off. Pass `--audio` to enable the micr
 playback, or `--no-audio` to keep them off. The flags conflict.
 `--dry-run` alone still shares your screen.
 
+Pass `--allow-control` (`mcp` only, off by default) to expose the local
+`control` tool. Without `--allow-control`, the server exposes six tools and
+returns no screen frames. With `--allow-control`, `control` executes explicit
+desktop steps locally without contacting Skydive and returns a
+privacy-filtered PNG to the MCP client, which may forward that screenshot to
+its model provider. Read the [MCP trust boundary](security.md#mcp-trust-boundary)
+and [ADR-0028](https://github.com/OttoOps/opendyv/blob/main/docs/adr/0028-opt-in-local-mcp-control.md)
+before enabling `--allow-control`.
+
 Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
 only) to end a task once Skydive has gone quiet. Details follow the tool list.
 
@@ -1083,7 +1092,8 @@ Set `--ghost-size` and any `--launch` commands at registration. The programs
 you launch still have access to your home directory, even in a dry run.
 
 The server reads one JSON-RPC message per line on stdin, writes replies and
-notifications to stdout and logs to stderr. It offers six tools.
+notifications to stdout and logs to stderr. By default it offers six tools,
+and adding `--allow-control` adds `control`.
 
 - `opendyv_doctor` takes no arguments and returns the
   [doctor JSON report](#opendyv-doctor) with the server's privacy flags applied
@@ -1095,8 +1105,8 @@ notifications to stdout and logs to stderr. It offers six tools.
   `has_app_rules`, `has_region_masks`, `has_spotlight`, `has_denied_hotkeys`,
   `has_cli_locks`, `lens`, `shields` and `input_gates`). It omits profile names,
   preferences paths, rule or region names, window titles and custom secret
-  patterns. You can call it during a task to see live curtain, fail-closed,
-  lens and session-restriction state.
+  patterns. You can call it during a task or a `control` call to see live
+  curtain, fail-closed, lens and session-restriction state.
 - `opendyv_update_check`, `opendyv_update_dismiss` and `opendyv_update`
   take no arguments and act on the binary that runs the server. See
   [Updates from an MCP client](#updates-from-an-mcp-client).
@@ -1108,10 +1118,55 @@ notifications to stdout and logs to stderr. It offers six tools.
   for `confirm_on_app_switch`, `confirm_on_password_field`,
   `confirm_on_terminal_type`, `mask_unknown_windows`, `mask_self`,
   `redact_secret_patterns` and `curtain`) only tighten that single session;
-  they never persist or weaken local rules or CLI locks. A second task gets a
-  busy error until the first session ends.
+  they never persist or weaken local rules or CLI locks. A second task or
+  `control` call gets a busy error until the active session ends.
+- `control` (available only with `--allow-control`) runs 1 to 50 ordered local
+  steps without opening a Skydive session and returns per-step results plus a
+  privacy-filtered PNG (`image/png`) in the MCP image content block. Each step
+  is a JSON object whose `kind` is `key`, `type`, `click`, `wait` or
+  `wait_still`. Optional `timeout_secs` bounds the whole call, and optional
+  restrict-only `privacy` uses the same fields as `skydive_task`.
 
-For example, call `skydive_task` with these arguments.
+| Step `kind` | Fields | Behavior |
+| --- | --- | --- |
+| `key` | `key` (string, 1 to 256 bytes) | Press one key (`Return`, `Escape`, `a`) or a `+`-separated chord (`ctrl+alt+t`). |
+| `type` | `text` (string, 1 to 4096 bytes, no NUL) | Type text locally without echoing it in results or logs. |
+| `click` | `x`, `y` (numbers `0..=1000000`), optional `button` (`left`, `right`, `middle`), optional `action` (`single`, `double`, `triple`) | Click at picture pixel coordinates matching the returned PNG (or display coordinates under `--no-video`), or normalized `0..=1` fractions. |
+| `wait` | `ms` (integer `1..=30000`) | Pause for `ms` milliseconds. |
+| `wait_still` | optional `quiet_ms` (integer `1..=10000`, default `300`), optional `timeout_ms` (integer `1..=30000`, default `5000`, at least `quiet_ms`) | Poll privacy-filtered frames until consecutive frames match for `quiet_ms`, or fail if `timeout_ms` elapses. |
+
+For example, register with `--allow-control` and call `control` with these
+arguments.
+
+```sh
+claude mcp add opendyv-control -- opendyv mcp --allow-control
+```
+
+```json
+{
+  "steps": [
+    {"kind": "key", "key": "ctrl+alt+t"},
+    {"kind": "wait_still", "quiet_ms": 300, "timeout_ms": 5000},
+    {"kind": "type", "text": "date"},
+    {"kind": "key", "key": "Return"},
+    {"kind": "wait_still"}
+  ]
+}
+```
+
+`control` validates all 1 to 50 steps before opening capture or sending input
+and stops at the first failed or denied step. It enforces the active privacy
+profile, CLI locks, display authority checks, App Lens, and local
+`--confirm-on-*` elicitation gates before sending input, and fails closed
+before step 1 if local privacy settings cannot be enforced. With `--dry-run`,
+it injects no input and still enforces non-confirmation privacy rules. With
+`--no-video`, it opens no screen capture, returns no PNG, and refuses any call
+containing `wait_still` before step 1. `notifications/cancelled`,
+`timeout_secs` and stdin EOF interrupt waits, `wait_still`, capture,
+elicitation and input, skip later steps, omit the PNG, release held keys and
+buttons and stop capture before returning.
+
+For `skydive_task`, call the tool with these arguments.
 
 ```json
 {"prompt":"Check whether the Settings dialog opens.", "timeout_secs":60}

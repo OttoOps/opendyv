@@ -14,13 +14,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 directories.workspace = true
 eframe.workspace = true
+fast_image_resize.workspace = true
 opendyv-auth = { path = "../opendyv-auth" }
 opendyv-platform = { path = "../opendyv-platform" }
 opendyv-protocol = { path = "../opendyv-protocol" }
 opendyv-transceiver = { path = "../opendyv-transceiver" }
+png.workspace = true
 reqwest.workspace = true
 same-file = "1.0"
 semver = "1.0"

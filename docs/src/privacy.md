@@ -16,6 +16,11 @@ a session relay or collect a separate copy of your session.
   results. These can contain private information, including other people's
   messages or voices. In live mode the service can also interact with your
   desktop through your keyboard and mouse.
+- **Opt-in MCP local control.** Default `opendyv mcp` returns no screen frames.
+  If you opt in with `opendyv mcp --allow-control`, the `control` tool runs
+  steps locally without contacting Skydive and returns a privacy-filtered PNG
+  to the MCP client (unless you pass `--no-video`). Your MCP client may send
+  that PNG to its own model provider or keep it in session history.
 - **Connectivity.** The WebRTC peer learns network addresses needed to
   connect. By default the client also contacts Google's STUN server, which
   sees your network address. Use `--no-ice-servers` or choose an

@@ -56,7 +56,7 @@ const MAX_TRACKED_COMMANDS: usize = 256;
 const MAX_CANCELLED_COMMANDS: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 4096;
 const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
-const MAX_LOCAL_CONFIRMATIONS: usize = 8;
+pub(crate) const MAX_LOCAL_CONFIRMATIONS: usize = 8;
 /// Offset in milliseconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
@@ -1049,7 +1049,7 @@ const MIN_WINDOW_REFRESH: Duration = Duration::from_millis(5);
 const GHOST_LAUNCH_LENS_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const UNUSABLE_PREFERENCES: &str = "The privacy preferences cannot be used, so the session did not start. `opendyv \
                                     doctor` reports why in `privacy.preferences.error`";
-const GHOST_WINDOWS: &str = "ghost desktop window tracking is unavailable";
+pub(crate) const GHOST_WINDOWS: &str = "ghost desktop window tracking is unavailable";
 const UNUSABLE_FLAGS: &str = "The privacy flags cannot be applied, so the session did not start";
 const FLAGS_ONLY_RESTRICT: &str = "Privacy flags only add restrictions to the active privacy profile";
 
@@ -1112,7 +1112,7 @@ impl SessionPrivacy {
         Ok(policy)
     }
 
-    fn policy_handle(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
+    pub(crate) fn policy_handle(options: &PrivacyOptions) -> Result<PrivacyPolicyHandle> {
         options.policy_handle().map_err(|error| match error {
             PrivacyError::UnknownProfile => anyhow!("{UNUSABLE_FLAGS}: {error}"),
             PrivacyError::Flag { .. } => anyhow!("{UNUSABLE_FLAGS}: {error}. {FLAGS_ONLY_RESTRICT}"),
@@ -1340,7 +1340,7 @@ impl SessionPrivacy {
     /// Resolves a CLI or saved-profile App Lens or Workspace Lens against the ghost compositor's
     /// live tracker after `--launch` applications have been started, waiting briefly for launched
     /// windows to map.
-    async fn resolve_launched_lens(
+    pub(crate) async fn resolve_launched_lens(
         &mut self,
         choice: &LensChoice,
         source: Option<LensSource>,
@@ -4413,7 +4413,7 @@ pub(crate) fn refusal_line(
 }
 
 /// The code of a result the privacy gate refused, which is all of it the service sees.
-fn privacy_block_code(error: &str) -> Option<&str> {
+pub(crate) fn privacy_block_code(error: &str) -> Option<&str> {
     error.strip_prefix("blocked_by_privacy_policy:")
 }
 
@@ -4506,7 +4506,7 @@ fn privacy_summary(state: &PrivacyPolicyState, lens: Option<&LensSlot>) -> Vec<S
 
 /// The question a confirmation gate asks. The handler's copy names no app, since a handler may
 /// pass it to another program; this machine's terminal also shows the target app.
-fn local_confirm_prompts(request: &ConfirmationRequest) -> (String, String) {
+pub(crate) fn local_confirm_prompts(request: &ConfirmationRequest) -> (String, String) {
     let question = match request.gate() {
         InputGate::ConfirmOnAppSwitch => "Allow the next action to switch to another app",
         InputGate::ConfirmOnPasswordField => "Allow the next action to type into a password field",
@@ -4548,7 +4548,7 @@ fn parse_confirm_answer(line: &str, challenge: &str) -> Option<bool> {
     }
 }
 
-fn sanitize_terminal_text(text: &str) -> String {
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() {
@@ -6356,7 +6356,7 @@ fn report_screen_overlay(state: ScreenOverlay, video: bool, preview: bool, obser
 /// its state once. An open window that closes on its own reports once more, never before `Active`.
 /// The window holds `report` weakly, so a window thread stuck past the session keeps no observer
 /// alive, and a loss reaches the log only while the caller still holds `report`.
-fn injects_nothing(dry_run: bool, lens: Option<&LensChoice>) -> bool {
+pub(crate) fn injects_nothing(dry_run: bool, lens: Option<&LensChoice>) -> bool {
     dry_run || lens.is_some_and(LensChoice::is_portal)
 }
 
@@ -6403,7 +6403,7 @@ fn screen_overlay<W>(
     }
 }
 
-struct SessionGhost(Option<GhostDesktop>);
+pub(crate) struct SessionGhost(Option<GhostDesktop>);
 
 impl SessionGhost {
     async fn run_if_active<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -6416,7 +6416,7 @@ impl SessionGhost {
         response.await.context("ghost worker stopped")
     }
 
-    async fn start((width, height): (u32, u32), dry_run: bool, cow_home: bool) -> Result<Self> {
+    pub(crate) async fn start((width, height): (u32, u32), dry_run: bool, cow_home: bool) -> Result<Self> {
         let start = if cow_home { GhostDesktop::start_cow_home } else { GhostDesktop::start };
         let ghost =
             Self::run_if_active(move || start(width, height, dry_run).map(|desktop| Self(Some(desktop)))).await??;
@@ -6428,11 +6428,11 @@ impl SessionGhost {
         Self::run_if_active(move || desktop.review_home()).await?.context("Failed to review ghost home changes")
     }
 
-    fn target(&self) -> &GhostTarget {
+    pub(crate) fn target(&self) -> &GhostTarget {
         self.0.as_ref().expect("ghost ready").target()
     }
 
-    async fn launch(&mut self, argv: Box<[String]>) -> Result<()> {
+    pub(crate) async fn launch(&mut self, argv: Box<[String]>) -> Result<()> {
         let mut desktop = self.0.take().expect("ghost ready");
         let (ghost, result) = Self::run_if_active(move || {
             let result = desktop.launch(&argv);
@@ -6443,7 +6443,7 @@ impl SessionGhost {
         Ok(result?)
     }
 
-    async fn stop(mut self) -> Result<(), PlatformError> {
+    pub(crate) async fn stop(mut self) -> Result<(), PlatformError> {
         let Some(desktop) = self.0.take() else { return Ok(()) };
         tokio::task::spawn_blocking(move || desktop.stop())
             .await
@@ -6819,7 +6819,7 @@ async fn run_on_desktop(
 /// Refuses a lens this session cannot run: one without video, which would show the model nothing
 /// it could crop, or `--app-lens portal` on a ghost desktop (the desktop portal captures host
 /// Wayland windows, never the ghost compositor).
-fn check_lens_session(choice: &LensChoice, no_video: bool, on_desktop: bool) -> Result<()> {
+pub(crate) fn check_lens_session(choice: &LensChoice, no_video: bool, on_desktop: bool) -> Result<()> {
     let flag = choice.flag();
     ensure!(
         !(choice.is_portal() && choice.children),
