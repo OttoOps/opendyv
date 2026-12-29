@@ -316,6 +316,7 @@ enum ModifierKind {
     Control,
     Alt,
     Meta,
+    CapsLock,
 }
 
 fn validate_key_part(part: &str) -> Result<Option<ModifierKind>, &'static str> {
@@ -338,10 +339,11 @@ fn validate_key_part(part: &str) -> Result<Option<ModifierKind>, &'static str> {
             }
         }
         "super" | "meta" | "win" => Ok(Some(ModifierKind::Meta)),
+        "caps_lock" | "capslock" => Ok(Some(ModifierKind::CapsLock)),
         "return" | "enter" | "tab" | "space" | "backspace" | "delete" | "del" | "escape" | "esc" | "up" | "arrowup"
         | "down" | "arrowdown" | "left" | "arrowleft" | "right" | "arrowright" | "home" | "end" | "pageup"
-        | "page_up" | "pagedown" | "page_down" | "caps_lock" | "capslock" | "plus" | "f1" | "f2" | "f3" | "f4"
-        | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => Ok(None),
+        | "page_up" | "pagedown" | "page_down" | "plus" | "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8"
+        | "f9" | "f10" | "f11" | "f12" => Ok(None),
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
         "insert" | "ins" | "print_screen" | "printscreen" | "prtsc" | "print" | "menu" | "context_menu"
         | "contextmenu" | "apps" => Ok(None),
@@ -805,6 +807,36 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     let _ = cancel_rx.wait_for(|cancelled| *cancelled).await;
 }
 
+/// Runs ghost desktop startup while keeping ownership across cancellation so any in-progress
+/// startup finishes and tears down before the active MCP session slot is released.
+async fn start_ghost_cancellable<T, F, S, SFut>(
+    cancel_rx: &mut watch::Receiver<bool>,
+    start: F,
+    stop: S,
+) -> Result<Option<T>>
+where
+    F: std::future::Future<Output = Result<T>>,
+    S: FnOnce(T) -> SFut,
+    SFut: std::future::Future<Output = Result<(), PlatformError>>,
+{
+    if *cancel_rx.borrow() {
+        return Ok(None);
+    }
+    tokio::pin!(start);
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            if let Ok(desktop) = start.await
+                && let Err(err) = stop(desktop).await
+            {
+                warn!("Failed to stop ghost desktop after cancelled startup: {err}");
+            }
+            Ok(None)
+        }
+        desktop = &mut start => desktop.map(Some),
+    }
+}
+
 #[derive(Serialize)]
 struct StepResult {
     index: usize,
@@ -1097,10 +1129,14 @@ pub(super) async fn run_control(
         let mut config: ExecutorConfig;
         if let Some(ghost) = opts.ghost.take() {
             ghost_launch = ghost.launch;
-            let desktop = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
-                desktop = SessionGhost::start(ghost.size, opts.dry_run, false) => desktop?,
+            let Some(desktop) = start_ghost_cancellable(
+                &mut cancel_rx,
+                SessionGhost::start(ghost.size, opts.dry_run, false),
+                SessionGhost::stop,
+            )
+            .await?
+            else {
+                return Ok(());
             };
             config = desktop.target().executor_config(opts.dry_run);
             ghost_desktop = Some(desktop);
@@ -1356,6 +1392,31 @@ pub(super) async fn run_control(
                     match step {
                         ControlStep::Key { .. } | ControlStep::Type { .. } | ControlStep::Click { .. } => {
                             last_step_captured = false;
+                            if matches!(step, ControlStep::Click { .. }) && privacy.lens().is_some() && index > 0 {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel_rx) => return Err(("cancelled", String::new())),
+                                    _ = privacy.refresh_windows() => {}
+                                }
+                                let Some(worker) = capture.as_ref() else {
+                                    return Err(("error", "App Lens requires active screen capture".into()));
+                                };
+                                match worker.capture_until(&mut cancel_rx, None).await {
+                                    CaptureWait::Frame(frame) => {
+                                        executor
+                                            .set_picture_size(PictureSize { width: frame.width, height: frame.height });
+                                        latest_frame = Some(frame);
+                                    }
+                                    CaptureWait::Cancelled | CaptureWait::TimedOut => {
+                                        return Err(("cancelled", String::new()));
+                                    }
+                                    CaptureWait::Error(err) => {
+                                        capture_broken = true;
+                                        latest_frame = None;
+                                        return Err(("error", sanitize_diagnostic_text(&err.to_string())));
+                                    }
+                                }
+                            }
                             let cmd = match step.resolve_command(&executor, latest_frame.as_ref(), &config.display) {
                                 Ok(Some(cmd)) => cmd,
                                 Ok(None) => unreachable!("input step converts to command"),

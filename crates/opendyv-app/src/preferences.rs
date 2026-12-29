@@ -123,9 +123,10 @@ pub struct CliPrivacy {
     pub restrictions: Vec<PolicyEdit>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum WindowRefreshSignal {
     Wake,
+    Sync(tokio::sync::oneshot::Sender<()>),
     Stop,
 }
 
@@ -156,6 +157,14 @@ impl WindowRefreshControl {
         if let Some(tx) = self.signal.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             let _ = tx.send(WindowRefreshSignal::Wake);
         }
+    }
+
+    pub(crate) fn refresh_now(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let tx = self.signal.lock().unwrap_or_else(PoisonError::into_inner);
+        let sender = tx.as_ref()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        sender.send(WindowRefreshSignal::Sync(reply_tx)).ok()?;
+        Some(reply_rx)
     }
 
     pub(crate) fn stop(&self) {

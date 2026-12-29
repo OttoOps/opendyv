@@ -254,6 +254,9 @@ async fn validates_1_to_50_steps_before_starting_or_sending_input() {
             json!({"steps":[{"kind":"key","key":"+t"}]}),
             json!({"steps":[{"kind":"key","key":"ctrl+ "}]}),
             json!({"steps":[{"kind":"key","key":"ctrl+ctrl+t"}]}),
+            json!({"steps":[{"kind":"key","key":"caps_lock+capslock+a"}]}),
+            json!({"steps":[{"kind":"key","key":"caps_lock+caps_lock+a"}]}),
+            json!({"steps":[{"kind":"key","key":"capslock+capslock+a"}]}),
             json!({"steps":[{"kind":"key","key":"Return","extra":true}]}),
             json!({"steps":[{"kind":"type","text":""}]}),
             json!({"steps":[{"kind":"type","text":secret_bad_text}]}),
@@ -299,6 +302,7 @@ async fn validates_1_to_50_steps_before_starting_or_sending_input() {
             json!({"kind":"key","key":"plus"}),
             json!({"kind":"key","key":"ctrl+alt+t"}),
             json!({"kind":"key","key":"ctrl+plus"}),
+            json!({"kind":"key","key":"caps_lock+a"}),
             json!({"kind":"type","text":"date"}),
             json!({"kind":"click","coordinates":"pixels","x":100,"y":50,"button":"left","action":"single"}),
             json!({"kind":"click","coordinates":"normalized","x":0.5,"y":0.5,"button":"right","action":"double"}),
@@ -1963,5 +1967,285 @@ async fn wait_still_enforces_timeout_on_stalled_and_late_identical_captures() {
         };
         let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
         served.unwrap();
+    }
+}
+
+struct DynamicTracker(Arc<Mutex<Vec<WindowInfo>>>);
+
+impl WindowTracker for DynamicTracker {
+    fn capability(&self) -> WindowTrackingCapability {
+        WindowTrackingCapability::Full
+    }
+
+    fn query(&self) -> Result<WindowQuery, String> {
+        Ok(WindowQuery {
+            taken_at: std::time::Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: self.0.lock().unwrap().clone(),
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        })
+    }
+}
+
+#[tokio::test]
+async fn app_lens_refreshes_geometry_before_subsequent_clicks_and_fails_closed_when_hidden_or_shrunk() {
+    let display = synthetic_display(320, 180);
+
+    // 1. After step 1 moves/maximizes the lensed window from (160,20,140,140) to (0,0,320,180),
+    //    step 3 click at pixel (10,10) must map from the refreshed (0,0) origin into the masked
+    //    left half (0,0,0.5,1) instead of using the stale (160,20) origin.
+    {
+        let windows =
+            Arc::new(Mutex::new(vec![synthetic_window(1, "org.example.Editor", "Notes", (160, 20, 140, 140), true)]));
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&[
+                "--allow-control",
+                "--dry-run",
+                "--app-lens",
+                "org.example.Editor",
+                "--mask-region",
+                "0,0,0.5,1",
+            ]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 8],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        let moved = Arc::clone(&windows);
+        backend.fail_execute = Some(Arc::new(move |cmd| {
+            if cmd.kind == CommandKind::Press {
+                *moved.lock().unwrap() =
+                    vec![synthetic_window(1, "org.example.Editor", "Notes", (0, 0, 320, 180), true)];
+            }
+            None
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let tracker_windows = Arc::clone(&windows);
+        opts.run.privacy.test_tracker =
+            Some(TestTracker::new(move || Ok(Box::new(DynamicTracker(Arc::clone(&tracker_windows))))));
+
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "key", "key": "F11"},
+                                {"kind": "wait", "ms": 1},
+                                {"kind": "click", "coordinates": "pixels", "x": 10, "y": 10}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "denied", "refreshed lens origin must hit masked left half: {data}");
+            assert_eq!(data["executed_steps"], 3);
+            assert_eq!(data["steps"][2]["error"], "masked_region");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 2. If step 1 hides/closes the lensed window, step 2 click refreshes the lens to paused
+    //    and fails closed with lens_paused.
+    {
+        let windows =
+            Arc::new(Mutex::new(vec![synthetic_window(1, "org.example.Editor", "Notes", (160, 20, 140, 140), true)]));
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run", "--app-lens", "org.example.Editor"]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 8],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        let closed = Arc::clone(&windows);
+        backend.fail_execute = Some(Arc::new(move |cmd| {
+            if cmd.kind == CommandKind::Press {
+                closed.lock().unwrap().clear();
+            }
+            None
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let tracker_windows = Arc::clone(&windows);
+        opts.run.privacy.test_tracker =
+            Some(TestTracker::new(move || Ok(Box::new(DynamicTracker(Arc::clone(&tracker_windows))))));
+
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "key", "key": "Escape"},
+                                {"kind": "click", "coordinates": "pixels", "x": 10, "y": 10}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "denied", "closed lens window must pause before clicking: {data}");
+            assert_eq!(data["steps"][1]["error"], "lens_paused");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+
+    // 3. If step 1 shrinks the lensed window from 140x140 to 80x80, step 2 pixel click at (100,50)
+    //    is rejected against the refreshed 80x80 bounds.
+    {
+        let windows =
+            Arc::new(Mutex::new(vec![synthetic_window(1, "org.example.Editor", "Notes", (160, 20, 140, 140), true)]));
+        let (mut opts, _, _) = with_synthetic_frames(
+            mcp_options(&["--allow-control", "--dry-run", "--app-lens", "org.example.Editor"]),
+            display.clone(),
+            vec![solid_rgba(320, 180, GREEN); 8],
+            true,
+        );
+        let mut backend = (*opts.test_control.take().unwrap()).clone();
+        let shrunk = Arc::clone(&windows);
+        backend.fail_execute = Some(Arc::new(move |cmd| {
+            if cmd.kind == CommandKind::Press {
+                *shrunk.lock().unwrap() =
+                    vec![synthetic_window(1, "org.example.Editor", "Notes", (160, 20, 80, 80), true)];
+            }
+            None
+        }));
+        opts.test_control = Some(Arc::new(backend));
+        let tracker_windows = Arc::clone(&windows);
+        opts.run.privacy.test_tracker =
+            Some(TestTracker::new(move || Ok(Box::new(DynamicTracker(Arc::clone(&tracker_windows))))));
+
+        let (mut client, input) = duplex(131072);
+        let (output, response) = duplex(131072);
+        let mut lines = BufReader::new(response).lines();
+        let run = serve_options(opts, BufReader::new(input), output, |_, _, _, _| async { panic!() });
+        let drive = async {
+            handshake(&mut client, &mut lines, false).await;
+            send(
+                &mut client,
+                json!({
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "control",
+                        "arguments": {
+                            "steps": [
+                                {"kind": "key", "key": "a"},
+                                {"kind": "click", "coordinates": "pixels", "x": 100, "y": 50}
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await;
+            let resp = read(&mut lines).await;
+            let data = &resp["result"]["structuredContent"];
+            assert_eq!(data["outcome"], "error", "{data}");
+            assert!(data["steps"][1]["error"].as_str().unwrap().contains("80x80"), "{data}");
+            drop(client);
+        };
+        let (served, ()) = timeout(WAIT, async { tokio::join!(run, drive) }).await.unwrap();
+        served.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ghost_startup_cancellation_awaits_in_progress_start_and_teardown() {
+    // 1. Cancellation already set before starting skips both start and stop.
+    {
+        let (_cancel_tx, mut cancel_rx) = watch::channel(true);
+        let started = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let s = Arc::clone(&started);
+        let st = Arc::clone(&stopped);
+        let res = start_ghost_cancellable(
+            &mut cancel_rx,
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            move |_| async move {
+                st.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Cancellation arriving mid-startup awaits both startup completion and teardown before returning.
+    {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (start_entered_tx, start_entered_rx) = oneshot::channel::<()>();
+        let (start_finish_tx, start_finish_rx) = oneshot::channel::<()>();
+        let (stop_entered_tx, stop_entered_rx) = oneshot::channel::<()>();
+        let (stop_finish_tx, stop_finish_rx) = oneshot::channel::<()>();
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let stopped_flag = Arc::clone(&stopped);
+
+        let mut task = tokio::spawn(async move {
+            start_ghost_cancellable(
+                &mut cancel_rx,
+                async move {
+                    let _ = start_entered_tx.send(());
+                    let _ = start_finish_rx.await;
+                    Ok(42usize)
+                },
+                move |desktop| async move {
+                    assert_eq!(desktop, 42);
+                    let _ = stop_entered_tx.send(());
+                    let _ = stop_finish_rx.await;
+                    stopped_flag.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        start_entered_rx.await.unwrap();
+        cancel_tx.send_replace(true);
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "must not return before in-progress ghost startup completes");
+
+        start_finish_tx.send(()).unwrap();
+        stop_entered_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "must not return before ghost teardown finishes");
+
+        stop_finish_tx.send(()).unwrap();
+        let res = timeout(WAIT, &mut task).await.unwrap().unwrap().unwrap();
+        assert!(res.is_none());
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
     }
 }
