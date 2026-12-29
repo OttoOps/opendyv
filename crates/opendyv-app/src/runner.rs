@@ -1398,6 +1398,12 @@ impl SessionPrivacy {
         self.lens_source
     }
 
+    pub(crate) async fn refresh_windows(&self) {
+        if let Some(rx) = self._windows.as_ref().and_then(|w| w.control.refresh_now()) {
+            let _ = rx.await;
+        }
+    }
+
     /// The bound mask provider, shared with capture, input, and procedure observation checks.
     pub(crate) fn provider(&self) -> &Arc<PrivacyMaskProvider> {
         &self.provider
@@ -1531,6 +1537,12 @@ impl WindowRefresh {
                             last_revision = provider.policy().load().revision();
                             last_ui_refresh = Instant::now();
                             provider.track_windows(tracker.as_ref(), &display, fps);
+                        }
+                        Ok(crate::preferences::WindowRefreshSignal::Sync(reply)) => {
+                            last_revision = provider.policy().load().revision();
+                            last_ui_refresh = Instant::now();
+                            provider.track_windows(tracker.as_ref(), &display, fps);
+                            let _ = reply.send(());
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             let now = Instant::now();
