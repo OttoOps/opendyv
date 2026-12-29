@@ -1057,6 +1057,7 @@ pub(crate) struct SessionPrivacy {
     provider: Arc<PrivacyMaskProvider>,
     lens: Option<SessionLens>,
     lens_source: Option<LensSource>,
+    window_store: Option<WindowSnapshotPublisher>,
     pending_launcher_policy: Option<(crate::preferences::LauncherSlot, Arc<crate::preferences::LauncherPolicy>)>,
     _windows: Option<WindowRefresh>,
     _curtain: Option<crate::preferences::CurtainBinding>,
@@ -1313,6 +1314,7 @@ impl SessionPrivacy {
         } else {
             (None, None)
         };
+        let window_store = tracker.is_ok().then(|| publisher.clone());
         let windows = match (tracker, refresh_channel) {
             (Ok(tracker), Some((control, rx))) => Some(WindowRefresh::spawn(
                 tracker,
@@ -1325,7 +1327,15 @@ impl SessionPrivacy {
             )?),
             _ => None,
         };
-        Ok(Self { provider, lens, lens_source, pending_launcher_policy, _windows: windows, _curtain: curtain })
+        Ok(Self {
+            provider,
+            lens,
+            lens_source,
+            window_store,
+            pending_launcher_policy,
+            _windows: windows,
+            _curtain: curtain,
+        })
     }
 
     /// Exposes the bound session's live [`LauncherPolicy`] to the GUI/MCP only after startup
@@ -1402,6 +1412,10 @@ impl SessionPrivacy {
         if let Some(rx) = self._windows.as_ref().and_then(|w| w.control.refresh_now()) {
             let _ = rx.await;
         }
+    }
+
+    pub(crate) fn latest_windows(&self) -> Option<Arc<opendyv_platform::WindowSnapshot>> {
+        self.window_store.as_ref().map(WindowSnapshotPublisher::load)
     }
 
     /// The bound mask provider, shared with capture, input, and procedure observation checks.
