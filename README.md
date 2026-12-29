@@ -23,14 +23,16 @@ and [docs/protocol.md](docs/protocol.md) has the extracted specification.
 
 ## Install
 
-Download `SHA256SUMS` and one file from the [latest release](https://github.com/OttoOps/opendyv/releases/latest)
-into an empty directory. Follow the instructions for your platform to verify
-the checksum and build provenance before installing.
+For direct downloads from the [latest release](https://github.com/OttoOps/opendyv/releases/latest),
+save `SHA256SUMS` and one file into an empty directory. Follow the
+instructions for your platform to verify the checksum and build provenance
+before installing.
 
 - **Linux x86_64** · Choose a [package](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives)
   or [install the tarball manually](https://ottoops.com/opendyv/getting-started.html#manual-install).
-- **Windows x64** · [Extract the portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip).
-  The executable is unsigned.
+- **Windows x64** · Install the [Microsoft Store](https://ottoops.com/opendyv/getting-started.html#microsoft-store)
+  package, which Microsoft signs, or [extract the portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip).
+  The portable executable is unsigned.
 - **macOS** · Download the [Apple silicon archive](https://ottoops.com/opendyv/getting-started.html#macos-archive)
   and check the Developer ID signature and notarization. On an Intel Mac,
   [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
@@ -46,8 +48,10 @@ On older Debian or Ubuntu releases, or if your repositories lack
 `libxdo.so.3`, [build from source](https://ottoops.com/opendyv/getting-started.html#build-from-source).
 The archive uses the same binary and requires the same libraries.
 
-Use [`opendyv update --check`](https://ottoops.com/opendyv/getting-started.html#upgrade-an-existing-installation)
-to check for updates. `opendyv update` can replace a standalone binary in place.
+For direct downloads, use
+[`opendyv update --check`](https://ottoops.com/opendyv/getting-started.html#upgrade-an-existing-installation)
+to check for updates. `opendyv update` can replace a standalone binary in
+place. The Microsoft Store updates the Store package.
 
 Run `opendyv doctor` in the desktop session you want to share to check your
 display server, input backend, monitors, audio and sign-in.
@@ -70,8 +74,8 @@ walks you through your first session.
 
 | Command | What it does |
 |---|---|
-| `opendyv update --check` | [Compares versions](https://ottoops.com/opendyv/cli.html#opendyv-update) without changing the installation. Exits `10` when an update is available. |
-| `opendyv update` | Verifies and replaces a standalone binary or tells you which package manager to use. |
+| `opendyv update --check` | [Compares versions](https://ottoops.com/opendyv/cli.html#opendyv-update) without changing the installation, except for the Store package. Exits `10` when an update is available. |
+| `opendyv update` | Verifies and replaces a standalone binary or tells you which package manager to use. The Microsoft Store updates the Store package. |
 | `opendyv doctor` | [Reports](https://ottoops.com/opendyv/cli.html#opendyv-doctor) the display server, input backend, monitors, audio devices and sign-in, with notes on what is missing. |
 | `opendyv auth status`, `login` | [Shows or creates](https://ottoops.com/opendyv/authentication.html) the ChatGPT/Codex sign-in that opendyv reuses. |
 | `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. Exits nonzero if either request fails. |
@@ -99,8 +103,8 @@ for work in progress.
 | | Linux x86_64 | Windows x64 | macOS |
 |---|---|---|---|
 | Desktop use | ✅ Regular use by the maintainer | ✅ Working sessions reported by contributors | Awaiting a live desktop test |
-| Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon tarball](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
-| Binary signing | No binary signature | [Unsigned executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
+| Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Microsoft Store](https://ottoops.com/opendyv/getting-started.html#microsoft-store), [portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon tarball](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
+| Binary signing | No binary signature | [Microsoft-signed Store package](https://ottoops.com/opendyv/code-signing.html#microsoft-store); [unsigned portable executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
 | Automated coverage | [X11 and Wayland lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | [Capture and annotations with a mock peer](https://ottoops.com/opendyv/platforms.html#windows) | [arm64 builds and tests](https://ottoops.com/opendyv/platforms.html#macos) |
 | Checks still to record | [Full Ubuntu checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) on GNOME Wayland and native X11 | [Mixed-DPI input and audio devices](https://ottoops.com/opendyv/platforms.html#windows) | [Screen Recording, Accessibility and microphone permissions](https://ottoops.com/opendyv/platforms.html#macos) |
 
@@ -122,10 +126,6 @@ for work in progress.
 
 ### Up next
 
-- **Windows distribution** · opendyv is in the [Microsoft Store](https://ottoops.com/opendyv/getting-started.html#microsoft-store).
-  A recorded install test remains open in [#198](https://github.com/OttoOps/opendyv/issues/198).
-  The portable ZIP remains unsigned. [SignPath signing](https://github.com/OttoOps/opendyv/issues/197)
-  is no longer planned.
 - **Desktop verification** · Check a live macOS session with permissions
   granted and record the remaining Linux and Windows checks above.
 - **Concurrent sessions** · Verify how many sessions Skydive allows per
