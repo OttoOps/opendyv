@@ -1847,7 +1847,13 @@ async fn wait_still_enforces_timeout_on_stalled_and_late_identical_captures() {
                 start.elapsed()
             );
             assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(
+                resp["result"]["content"].as_array().unwrap().len(),
+                1,
+                "stalled polling timeout must omit stale PNG"
+            );
             let data = &resp["result"]["structuredContent"];
+            assert!(data.get("image").is_none());
             assert_eq!(data["outcome"], "error");
             assert_eq!(data["executed_steps"], 1);
             assert!(data["steps"][0]["error"].as_str().unwrap().contains("80 ms"), "{data}");
@@ -1892,7 +1898,13 @@ async fn wait_still_enforces_timeout_on_stalled_and_late_identical_captures() {
             .await;
             let resp = read(&mut lines).await;
             assert_eq!(resp["result"]["isError"], true, "late identical frame must not pass wait_still: {resp}");
+            assert_eq!(
+                resp["result"]["content"].as_array().unwrap().len(),
+                1,
+                "late polling timeout must omit stale PNG"
+            );
             let data = &resp["result"]["structuredContent"];
+            assert!(data.get("image").is_none());
             assert_eq!(data["outcome"], "error");
             assert!(data["steps"][0]["error"].as_str().unwrap().contains("60 ms"), "{data}");
             drop(client);

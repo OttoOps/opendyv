@@ -84,7 +84,9 @@ frame would re-trigger Wayland ScreenCast portal prompts during polling.
   leaking timing changes.
 - After the steps run, `control` encodes the final post-redaction RGB frame
   as `image/png` in a base64 MCP image content block alongside the JSON text
-  and `structuredContent` summary.
+  and `structuredContent` summary. If capture fails or a `wait_still` capture
+  stalls past `timeout_ms`, `control` stops capture and omits the PNG instead
+  of returning a stale frame.
 - With `--no-video`, `control` opens no capture backend and returns no PNG.
   Any call containing `wait_still` under `--no-video` fails before step 1.
 - `notifications/cancelled`, `timeout_secs`, and stdin EOF interrupt active

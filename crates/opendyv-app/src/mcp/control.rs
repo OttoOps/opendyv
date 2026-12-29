@@ -905,7 +905,7 @@ async fn run_wait_still(
         }
         let curr = match capture.capture_until(cancel_rx, Some(deadline)).await {
             CaptureWait::Cancelled => return Err(WaitStillError::Cancelled),
-            CaptureWait::TimedOut => return Err(WaitStillError::TimedOut { last_frame: Some(prev) }),
+            CaptureWait::TimedOut => return Err(WaitStillError::TimedOut { last_frame: None }),
             CaptureWait::Error(err) => return Err(WaitStillError::Capture(err)),
             CaptureWait::Frame(frame) => frame,
         };
