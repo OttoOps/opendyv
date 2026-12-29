@@ -49,10 +49,22 @@ pub(super) type TestCaptureFn =
     Arc<dyn Fn(&DisplayInfo, u32, u32, &AtomicBool) -> Result<H264ScreenCapturer, PlatformError> + Send + Sync>;
 
 #[cfg(test)]
+pub(super) type TestValidateTextFn = Arc<dyn Fn(&str) -> Result<(), PlatformError> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type TestFailExecuteFn = Arc<dyn Fn(&CommandBody) -> Option<String> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type TestCaptureDelayFn = Arc<dyn Fn(usize, &AtomicBool) + Send + Sync>;
+
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(super) struct TestControlBackend {
     pub display: Option<TestDisplayFn>,
     pub capture: Option<TestCaptureFn>,
+    pub validate_text: Option<TestValidateTextFn>,
+    pub fail_execute: Option<TestFailExecuteFn>,
+    pub capture_delay: Option<TestCaptureDelayFn>,
     /// Keep the executor in dry-run even when `opts.dry_run` is false so offline tests can exercise
     /// live elicitation and display checks without injecting real input into any desktop.
     pub force_executor_dry_run: bool,
@@ -80,16 +92,30 @@ pub(super) fn tool_schema(privacy_schema: Value) -> Value {
         "required": ["kind", "text"],
         "additionalProperties": false
     });
-    let click_step = json!({
+    let click_pixels_step = json!({
         "type": "object",
         "properties": {
             "kind": {"const": "click"},
+            "coordinates": {"const": "pixels"},
             "x": {"type": "number", "minimum": 0, "maximum": MAX_CLICK_COORD},
             "y": {"type": "number", "minimum": 0, "maximum": MAX_CLICK_COORD},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
             "action": {"type": "string", "enum": ["single", "double", "triple"]}
         },
-        "required": ["kind", "x", "y"],
+        "required": ["kind", "coordinates", "x", "y"],
+        "additionalProperties": false
+    });
+    let click_normalized_step = json!({
+        "type": "object",
+        "properties": {
+            "kind": {"const": "click"},
+            "coordinates": {"const": "normalized"},
+            "x": {"type": "number", "minimum": 0, "maximum": 1},
+            "y": {"type": "number", "minimum": 0, "maximum": 1},
+            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+            "action": {"type": "string", "enum": ["single", "double", "triple"]}
+        },
+        "required": ["kind", "coordinates", "x", "y"],
         "additionalProperties": false
     });
     let wait_step = json!({
@@ -126,7 +152,14 @@ pub(super) fn tool_schema(privacy_schema: Value) -> Value {
                     "minItems": MIN_STEPS,
                     "maxItems": MAX_STEPS,
                     "items": {
-                        "oneOf": [key_step, type_step, click_step, wait_step, wait_still_step]
+                        "oneOf": [
+                            key_step,
+                            type_step,
+                            click_pixels_step,
+                            click_normalized_step,
+                            wait_step,
+                            wait_still_step
+                        ]
                     }
                 },
                 "timeout_secs": {"type": "number", "exclusiveMinimum": 0},
@@ -178,13 +211,31 @@ impl ClickAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickCoordinates {
+    Pixels,
+    Normalized,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum ControlStep {
     Key { key: String, is_chord: bool },
     Type { text: String },
-    Click { x: f64, y: f64, button: ClickButton, action: ClickAction },
+    Click { x: f64, y: f64, coordinates: ClickCoordinates, button: ClickButton, action: ClickAction },
     Wait { ms: u64 },
     WaitStill { quiet_ms: u64, timeout_ms: u64 },
+}
+
+fn pixel_to_normalized(x: f64, y: f64, width: u32, height: u32) -> Result<(f64, f64), String> {
+    if width == 0 || height == 0 {
+        return Err("click pixel coordinates unavailable for zero-sized target".into());
+    }
+    let w = f64::from(width);
+    let h = f64::from(height);
+    if !x.is_finite() || !y.is_finite() || !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+        return Err(format!("click pixel coordinates out of bounds for {width}x{height}"));
+    }
+    Ok(((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0)))
 }
 
 impl ControlStep {
@@ -198,33 +249,57 @@ impl ControlStep {
         }
     }
 
-    fn to_command(&self) -> Option<CommandBody> {
+    fn resolve_command(
+        &self,
+        executor: &DesktopCommandExecutor,
+        latest_frame: Option<&CapturedFrame>,
+        display: &DisplayInfo,
+    ) -> Result<Option<CommandBody>, String> {
         match self {
             Self::Key { key, is_chord: false } => {
                 let mut cmd = CommandBody::empty(CommandKind::Press);
                 cmd.key = Some(key.clone());
-                Some(cmd)
+                Ok(Some(cmd))
             }
             Self::Key { key, is_chord: true } => {
                 let mut cmd = CommandBody::empty(CommandKind::Hotkey);
                 cmd.name = Some(key.clone());
-                Some(cmd)
+                Ok(Some(cmd))
             }
             Self::Type { text } => {
                 let mut cmd = CommandBody::empty(CommandKind::Text);
                 cmd.text = Some(text.clone());
-                Some(cmd)
+                Ok(Some(cmd))
             }
-            Self::Click { x, y, button, action } => {
+            Self::Click { x, y, coordinates, button, action } => {
+                let (rx, ry) = match coordinates {
+                    ClickCoordinates::Normalized => (*x, *y),
+                    ClickCoordinates::Pixels => {
+                        if let Some(lens) = executor.lens().and_then(|slot| slot.load()) {
+                            if let Some(transform) = lens.transform() {
+                                let encoded = transform.encoded();
+                                pixel_to_normalized(*x, *y, encoded.width, encoded.height)?
+                            } else {
+                                // Paused or unanchored lens: let PrivacyGate return lens_paused / lens_unanchored.
+                                (0.0, 0.0)
+                            }
+                        } else {
+                            let (width, height) = latest_frame
+                                .map(|frame| (frame.width, frame.height))
+                                .unwrap_or((display.width, display.height));
+                            pixel_to_normalized(*x, *y, width, height)?
+                        }
+                    }
+                };
                 let mut cmd = CommandBody::empty(CommandKind::Click);
-                cmd.x = Some(*x);
-                cmd.y = Some(*y);
+                cmd.x = Some(rx);
+                cmd.y = Some(ry);
                 cmd.absolute = Some(true);
                 cmd.button = Some(button.as_str().into());
                 cmd.action = Some(action.as_str().into());
-                Some(cmd)
+                Ok(Some(cmd))
             }
-            Self::Wait { .. } | Self::WaitStill { .. } => None,
+            Self::Wait { .. } | Self::WaitStill { .. } => Ok(None),
         }
     }
 }
@@ -338,16 +413,24 @@ fn parse_step(value: &Value) -> Result<ControlStep, &'static str> {
             Ok(ControlStep::Type { text: text.to_owned() })
         }
         "click" => {
-            if obj.keys().any(|k| !matches!(k.as_str(), "kind" | "x" | "y" | "button" | "action")) {
+            if obj.keys().any(|k| !matches!(k.as_str(), "kind" | "coordinates" | "x" | "y" | "button" | "action")) {
                 return Err("Invalid click step: unexpected field");
             }
+            let coordinates = match obj.get("coordinates").and_then(Value::as_str) {
+                Some("pixels") => ClickCoordinates::Pixels,
+                Some("normalized") => ClickCoordinates::Normalized,
+                _ => return Err("Invalid click step: coordinates must be \"pixels\" or \"normalized\""),
+            };
+            let (max_coord, coord_err) = match coordinates {
+                ClickCoordinates::Pixels => {
+                    (MAX_CLICK_COORD, "Invalid click step: expected finite non-negative pixel x and y coordinates")
+                }
+                ClickCoordinates::Normalized => (1.0, "Invalid click step: normalized x and y must be within 0..=1"),
+            };
             let coord = |name: &str| -> Result<f64, &'static str> {
-                let v = obj
-                    .get(name)
-                    .and_then(Value::as_f64)
-                    .ok_or("Invalid click step: expected finite non-negative x and y coordinates")?;
-                if !v.is_finite() || !(0.0..=MAX_CLICK_COORD).contains(&v) {
-                    return Err("Invalid click step: expected finite non-negative x and y coordinates");
+                let v = obj.get(name).and_then(Value::as_f64).ok_or(coord_err)?;
+                if !v.is_finite() || !(0.0..=max_coord).contains(&v) {
+                    return Err(coord_err);
                 }
                 Ok(v)
             };
@@ -371,7 +454,7 @@ fn parse_step(value: &Value) -> Result<ControlStep, &'static str> {
                     _ => return Err("Invalid click step: action must be single, double, or triple"),
                 },
             };
-            Ok(ControlStep::Click { x, y, button, action })
+            Ok(ControlStep::Click { x, y, coordinates, button, action })
         }
         "wait" => {
             if obj.keys().any(|k| !matches!(k.as_str(), "kind" | "ms")) {
@@ -515,6 +598,13 @@ struct ControlCapture {
     join: CaptureJoin,
 }
 
+enum CaptureWait {
+    Frame(CapturedFrame),
+    Error(PlatformError),
+    Cancelled,
+    TimedOut,
+}
+
 impl ControlCapture {
     #[allow(clippy::too_many_arguments)]
     fn spawn(
@@ -524,6 +614,7 @@ impl ControlCapture {
         lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         open_backend: impl FnOnce(&AtomicBool, GhostPreview) -> Result<H264ScreenCapturer, PlatformError> + Send + 'static,
         #[cfg(test)] captured_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        #[cfg(test)] capture_delay: Option<TestCaptureDelayFn>,
     ) -> Result<(Self, oneshot::Receiver<Result<CapturedFrame, PlatformError>>)> {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CaptureCmd>();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -574,7 +665,17 @@ impl ControlCapture {
                 }
 
                 let mut last_preview: Option<Arc<GhostFrame>> = None;
+                #[cfg(test)]
+                let mut capture_index: usize = 0;
                 let mut capture_one = |capturer: &mut H264ScreenCapturer| -> Result<CapturedFrame, PlatformError> {
+                    #[cfg(test)]
+                    {
+                        let idx = capture_index;
+                        capture_index += 1;
+                        if let Some(delay) = &capture_delay {
+                            delay(idx, &flag);
+                        }
+                    }
                     if flag.load(Ordering::Acquire) {
                         return Err(PlatformError::Capture("capture cancelled".into()));
                     }
@@ -619,21 +720,43 @@ impl ControlCapture {
         Ok((Self { cancel, cmd_tx, join: Arc::new(Mutex::new(Some(handle))) }, ready_rx))
     }
 
-    async fn capture_cancellable(
-        &self,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Result<CapturedFrame, PlatformError>, ()> {
+    async fn capture_until(&self, cancel_rx: &mut watch::Receiver<bool>, deadline: Option<Instant>) -> CaptureWait {
         if *cancel_rx.borrow() {
-            return Err(());
+            return CaptureWait::Cancelled;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            self.signal_stop();
+            return CaptureWait::TimedOut;
         }
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send(CaptureCmd::Capture(tx)).is_err() {
-            return Ok(Err(PlatformError::Capture("capture worker stopped".into())));
+            return CaptureWait::Error(PlatformError::Capture("capture worker stopped".into()));
         }
+        let limit = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
-            _ = wait_cancelled(cancel_rx) => Err(()),
-            res = rx => Ok(res.unwrap_or_else(|_| Err(PlatformError::Capture("capture worker stopped".into())))),
+            _ = wait_cancelled(cancel_rx) => CaptureWait::Cancelled,
+            _ = limit => {
+                self.signal_stop();
+                CaptureWait::TimedOut
+            }
+            res = rx => match res {
+                Ok(Ok(frame)) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        self.signal_stop();
+                        CaptureWait::TimedOut
+                    } else {
+                        CaptureWait::Frame(frame)
+                    }
+                }
+                Ok(Err(err)) => CaptureWait::Error(err),
+                Err(_) => CaptureWait::Error(PlatformError::Capture("capture worker stopped".into())),
+            },
         }
     }
 
@@ -753,38 +876,51 @@ async fn run_wait_still(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let poll = Duration::from_millis((quiet_ms / 2).clamp(10, 100));
 
-    let mut prev = match capture.capture_cancellable(cancel_rx).await {
-        Err(()) => return Err(WaitStillError::Cancelled),
-        Ok(Err(err)) => return Err(WaitStillError::Capture(err)),
-        Ok(Ok(frame)) => frame,
+    let mut prev = match capture.capture_until(cancel_rx, Some(deadline)).await {
+        CaptureWait::Cancelled => return Err(WaitStillError::Cancelled),
+        CaptureWait::TimedOut => return Err(WaitStillError::TimedOut { last_frame: None }),
+        CaptureWait::Error(err) => return Err(WaitStillError::Capture(err)),
+        CaptureWait::Frame(frame) => frame,
     };
     executor.set_picture_size(PictureSize { width: prev.width, height: prev.height });
     let mut still_since = Instant::now();
+    if still_since >= deadline {
+        return Err(WaitStillError::TimedOut { last_frame: Some(prev) });
+    }
 
     loop {
         let now = Instant::now();
-        let next_poll = (now + poll).min(deadline);
+        if now >= deadline {
+            return Err(WaitStillError::TimedOut { last_frame: Some(prev) });
+        }
+        let target = (still_since + quiet).min(deadline);
+        let next_poll = (now + poll).min(target);
         tokio::select! {
             biased;
             _ = wait_cancelled(cancel_rx) => return Err(WaitStillError::Cancelled),
             _ = tokio::time::sleep_until(next_poll) => {}
         }
-        let curr = match capture.capture_cancellable(cancel_rx).await {
-            Err(()) => return Err(WaitStillError::Cancelled),
-            Ok(Err(err)) => return Err(WaitStillError::Capture(err)),
-            Ok(Ok(frame)) => frame,
+        if Instant::now() >= deadline {
+            return Err(WaitStillError::TimedOut { last_frame: Some(prev) });
+        }
+        let curr = match capture.capture_until(cancel_rx, Some(deadline)).await {
+            CaptureWait::Cancelled => return Err(WaitStillError::Cancelled),
+            CaptureWait::TimedOut => return Err(WaitStillError::TimedOut { last_frame: Some(prev) }),
+            CaptureWait::Error(err) => return Err(WaitStillError::Capture(err)),
+            CaptureWait::Frame(frame) => frame,
         };
+        let captured_at = Instant::now();
         executor.set_picture_size(PictureSize { width: curr.width, height: curr.height });
+        if captured_at >= deadline {
+            return Err(WaitStillError::TimedOut { last_frame: Some(curr) });
+        }
         if curr == prev {
-            if Instant::now().saturating_duration_since(still_since) >= quiet {
+            if captured_at.saturating_duration_since(still_since) >= quiet {
                 return Ok(curr);
             }
         } else {
             prev = curr;
-            still_since = Instant::now();
-        }
-        if Instant::now() >= deadline {
-            return Err(WaitStillError::TimedOut { last_frame: Some(prev) });
+            still_since = captured_at;
         }
     }
 }
@@ -1090,6 +1226,8 @@ pub(super) async fn run_control(
                 let test_capture = test_backend.as_ref().and_then(|b| b.capture.clone());
                 #[cfg(test)]
                 let captured_count = test_backend.as_ref().and_then(|b| b.captured_count.clone());
+                #[cfg(test)]
+                let capture_delay = test_backend.as_ref().and_then(|b| b.capture_delay.clone());
                 let (worker, ready) = ControlCapture::spawn(
                     Arc::clone(&capture_cancel),
                     config.display.clone(),
@@ -1118,6 +1256,8 @@ pub(super) async fn run_control(
                     },
                     #[cfg(test)]
                     captured_count,
+                    #[cfg(test)]
+                    capture_delay,
                 )?;
                 let opening = tokio::select! {
                     biased;
@@ -1149,19 +1289,48 @@ pub(super) async fn run_control(
 
             privacy.publish_launcher_policy();
 
-            // 5. Preflight all `type` steps against the active backend before sending any input.
+            // 5. Preflight `type` steps and fixed-target pixel clicks before sending any input.
+            if privacy.lens().is_none() {
+                let (target_w, target_h) = latest_frame
+                    .as_ref()
+                    .map(|frame| (frame.width, frame.height))
+                    .unwrap_or((config.display.width, config.display.height));
+                for step in &args.steps {
+                    if let ControlStep::Click { x, y, coordinates: ClickCoordinates::Pixels, .. } = step
+                        && let Err(err) = pixel_to_normalized(*x, *y, target_w, target_h)
+                    {
+                        if let Some(worker) = capture.take() {
+                            worker.stop_and_join().await;
+                        }
+                        let _ = executor.shutdown().await;
+                        return Err(anyhow!(err));
+                    }
+                }
+            }
             for step in &args.steps {
-                if let ControlStep::Type { text } = step
-                    && let Err(err) = executor.validate_text_cancellable(text, Some(&cancel_rx)).await
-                {
-                    if let Some(worker) = capture.take() {
-                        worker.stop_and_join().await;
+                if let ControlStep::Type { text } = step {
+                    let validation = {
+                        #[cfg(test)]
+                        if let Some(check) = test_backend.as_ref().and_then(|b| b.validate_text.as_ref()) {
+                            check(text)
+                        } else {
+                            executor.validate_text_cancellable(text, Some(&cancel_rx)).await
+                        }
+                        #[cfg(not(test))]
+                        {
+                            executor.validate_text_cancellable(text, Some(&cancel_rx)).await
+                        }
+                    };
+                    if validation.is_err() {
+                        if let Some(worker) = capture.take() {
+                            worker.stop_and_join().await;
+                        }
+                        let _ = executor.shutdown().await;
+                        if *cancel_rx.borrow() {
+                            return Ok(());
+                        }
+                        return Err(anyhow!("cannot type requested text on this input backend"));
                     }
-                    let _ = executor.shutdown().await;
-                    if *cancel_rx.borrow() {
-                        return Ok(());
-                    }
-                    return Err(anyhow!("cannot type requested text on this input backend: {err}"));
                 }
             }
 
@@ -1187,20 +1356,38 @@ pub(super) async fn run_control(
                     match step {
                         ControlStep::Key { .. } | ControlStep::Type { .. } | ControlStep::Click { .. } => {
                             last_step_captured = false;
-                            let cmd = step.to_command().expect("input step converts to command");
+                            let cmd = match step.resolve_command(&executor, latest_frame.as_ref(), &config.display) {
+                                Ok(Some(cmd)) => cmd,
+                                Ok(None) => unreachable!("input step converts to command"),
+                                Err(err) => return Err(("error", err)),
+                            };
                             let cmd_id = format!("control-{step_num}");
-                            match execute_confirmable_step(
-                                &executor,
-                                &cmd_id,
-                                &cmd,
-                                &mut cancel_rx,
-                                confirm.as_ref(),
-                                opts.dry_run,
-                            )
-                            .await
-                            {
+                            let outcome = {
+                                #[cfg(test)]
+                                let forced =
+                                    test_backend.as_ref().and_then(|b| b.fail_execute.as_ref()).and_then(|f| f(&cmd));
+                                #[cfg(not(test))]
+                                let forced: Option<String> = None;
+                                if let Some(err) = forced {
+                                    StepExecOutcome::Failed(err)
+                                } else {
+                                    execute_confirmable_step(
+                                        &executor,
+                                        &cmd_id,
+                                        &cmd,
+                                        &mut cancel_rx,
+                                        confirm.as_ref(),
+                                        opts.dry_run,
+                                    )
+                                    .await
+                                }
+                            };
+                            match outcome {
                                 StepExecOutcome::Ok => Ok(()),
                                 StepExecOutcome::Denied(code) => Err(("denied", code)),
+                                StepExecOutcome::Failed(_) if matches!(step, ControlStep::Type { .. }) => {
+                                    Err(("error", "text input failed".into()))
+                                }
                                 StepExecOutcome::Failed(err) => Err(("error", sanitize_diagnostic_text(&err))),
                                 StepExecOutcome::Cancelled => Err(("cancelled", String::new())),
                             }
@@ -1226,6 +1413,9 @@ pub(super) async fn run_control(
                                     if let Some(frame) = last_frame {
                                         latest_frame = Some(frame);
                                         last_step_captured = true;
+                                    } else {
+                                        capture_broken = true;
+                                        latest_frame = None;
                                     }
                                     Err(("error", format!("screen did not become still within {timeout_ms} ms")))
                                 }
@@ -1276,14 +1466,14 @@ pub(super) async fn run_control(
             if !*cancel_rx.borrow() && !opts.no_video && !capture_broken {
                 if !last_step_captured && let Some(worker) = capture.as_ref() {
                     progress.emit("capturing screenshot");
-                    match worker.capture_cancellable(&mut cancel_rx).await {
-                        Err(()) => {
+                    match worker.capture_until(&mut cancel_rx, None).await {
+                        CaptureWait::Cancelled | CaptureWait::TimedOut => {
                             latest_frame = None;
                         }
-                        Ok(Ok(frame)) => {
+                        CaptureWait::Frame(frame) => {
                             latest_frame = Some(frame);
                         }
-                        Ok(Err(err)) => {
+                        CaptureWait::Error(err) => {
                             latest_frame = None;
                             if step_outcome == "finished" {
                                 step_outcome = "error";
@@ -1348,7 +1538,7 @@ pub(super) async fn run_control(
     .await;
 
     if let Err(err) = run_result {
-        summary.error = Some(err.to_string());
+        summary.error = Some(sanitize_diagnostic_text(&err.to_string()));
     }
     summary.outcome = match *stop_tx.borrow() {
         Some(outcome @ ("timeout" | "cancelled")) => {
