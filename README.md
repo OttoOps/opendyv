@@ -74,8 +74,8 @@ walks you through your first session.
 
 | Command | What it does |
 |---|---|
-| `opendyv update --check` | [Compares versions](https://ottoops.com/opendyv/cli.html#opendyv-update) without changing the installation, except for the Store package. Exits `10` when an update is available. |
-| `opendyv update` | Verifies and replaces a standalone binary or tells you which package manager to use. The Microsoft Store updates the Store package. |
+| `opendyv update --check` | For non-Store installs, [compares versions](https://ottoops.com/opendyv/cli.html#opendyv-update) without changing the installation and exits `10` when an update is available. On the Store package, it exits `1` without contacting GitHub, so check **Microsoft Store > Library**. |
+| `opendyv update` | For non-Store installs, verifies and replaces a standalone binary or tells you which package manager to use. On the Store package, it exits `1`, so update through **Microsoft Store > Library**. |
 | `opendyv doctor` | [Reports](https://ottoops.com/opendyv/cli.html#opendyv-doctor) the display server, input backend, monitors, audio devices and sign-in, with notes on what is missing. |
 | `opendyv auth status`, `login` | [Shows or creates](https://ottoops.com/opendyv/authentication.html) the ChatGPT/Codex sign-in that opendyv reuses. |
 | `opendyv probe` | [Checks](https://ottoops.com/opendyv/cli.html#opendyv-probe) your Skydive engine, plan and rate limits. Exits nonzero if either request fails. |
@@ -104,7 +104,7 @@ for work in progress.
 |---|---|---|---|
 | Desktop use | ✅ Regular use by the maintainer | ✅ Working sessions reported by contributors | Awaiting a live desktop test |
 | Downloads | [`.deb`, `.rpm`, `.tar.gz`](https://ottoops.com/opendyv/getting-started.html#linux-packages-and-archives) | [Microsoft Store](https://ottoops.com/opendyv/getting-started.html#microsoft-store), [portable ZIP](https://ottoops.com/opendyv/getting-started.html#windows-zip) | [Apple silicon tarball](https://ottoops.com/opendyv/getting-started.html#macos-archive) |
-| Binary signing | No binary signature | [Microsoft-signed Store package](https://ottoops.com/opendyv/code-signing.html#microsoft-store); [unsigned portable executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
+| Binary signing | No binary signature | [Microsoft-signed Store package](https://ottoops.com/opendyv/code-signing.html#microsoft-store), [unsigned portable executable](https://ottoops.com/opendyv/code-signing.html#portable-windows-releases) | [Developer ID and Apple notarization](https://ottoops.com/opendyv/code-signing.html#macos-releases) |
 | Automated coverage | [X11 and Wayland lab](https://ottoops.com/opendyv/validation-lab.html#automated-end-to-end-scenarios) | [Capture and annotations with a mock peer](https://ottoops.com/opendyv/platforms.html#windows) | [arm64 builds and tests](https://ottoops.com/opendyv/platforms.html#macos) |
 | Checks still to record | [Full Ubuntu checklist](https://ottoops.com/opendyv/validation-lab.html#native-ubuntu-desktop-smoke-checklist) on GNOME Wayland and native X11 | [Mixed-DPI input and audio devices](https://ottoops.com/opendyv/platforms.html#windows) | [Screen Recording, Accessibility and microphone permissions](https://ottoops.com/opendyv/platforms.html#macos) |
 
