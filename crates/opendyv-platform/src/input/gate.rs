@@ -15,6 +15,7 @@ use super::{
     resolve_move_target, resolve_point_checked,
 };
 use crate::PlatformError;
+use crate::desktop::DesktopAccess;
 use crate::display::DisplayInfo;
 use crate::lens::{Lens, LensSlot, LensTarget};
 use crate::privacy::a11y::{Query, Reading};
@@ -321,6 +322,8 @@ struct Stamp {
     fail_closed: Option<Unavailable>,
     takeover: bool,
     hand_back: Option<crate::privacy::HandBack>,
+    desktop_generation: u64,
+    desktop_resume: Option<crate::privacy::DesktopResume>,
     frame: Option<Arc<FrameMask>>,
     scope: Arc<WindowScope>,
     lens: Option<Arc<Lens>>,
@@ -337,6 +340,8 @@ impl Stamp {
             self.fail_closed,
             self.takeover,
             self.hand_back,
+            self.desktop_generation,
+            self.desktop_resume,
             self.overlay,
         ) == (
             other.revision,
@@ -346,6 +351,8 @@ impl Stamp {
             other.fail_closed,
             other.takeover,
             other.hand_back,
+            other.desktop_generation,
+            other.desktop_resume,
             other.overlay,
         ) && Arc::ptr_eq(&self.scope, &other.scope)
             && same(&self.frame, &other.frame)
@@ -417,21 +424,26 @@ impl PrivacyGate {
     }
 
     /// The moment the tracker's snapshot must postdate before `consent`'s command reads windows,
-    /// and how long to wait for one, when the policy reads windows or a takeover hand-back barrier
-    /// is pending.
+    /// and how long to wait for one, when the policy reads windows or a takeover hand-back or
+    /// desktop-resume barrier is pending.
     pub(super) fn windows_due(&self, consent: &Consent) -> Option<(Instant, Instant)> {
         let after = self.fresh_after(consent)?;
-        let hand_back_waiting = self.privacy.provider.hand_back().is_some()
+        let resume_waiting = (self.privacy.provider.hand_back().is_some()
+            || self.privacy.provider.desktop_resume().is_some())
             && (self.privacy.provider.windows().is_some() || self.privacy.provider.requires_video_keyframe());
-        (self.window_rules_active() || hand_back_waiting).then(|| (after, after + self.privacy.max_snapshot_age))
+        (self.window_rules_active() || resume_waiting).then(|| (after, after + self.privacy.max_snapshot_age))
     }
 
-    /// Whether a pending takeover hand-back is still waiting for the post-hand-back IDR keyframe
-    /// write to complete on the active video stream.
+    /// Whether a pending takeover hand-back or desktop-resume barrier is still waiting for the
+    /// post-transition IDR keyframe write to complete on the active video stream.
     pub(super) fn hand_back_keyframe_pending(&self) -> bool {
         let provider = &self.privacy.provider;
-        let Some(hb) = provider.hand_back() else { return false };
-        provider.requires_video_keyframe() && provider.health().keyframe_epoch() < hb.epoch
+        if !provider.requires_video_keyframe() {
+            return false;
+        }
+        let keyframe_epoch = provider.health().keyframe_epoch();
+        provider.hand_back().is_some_and(|hb| keyframe_epoch < hb.epoch)
+            || provider.desktop_resume().is_some_and(|resume| keyframe_epoch < resume.epoch)
     }
 
     /// When the tracker's latest snapshot was taken.
@@ -440,10 +452,11 @@ impl PrivacyGate {
     }
 
     fn fresh_after(&self, consent: &Consent) -> Option<Instant> {
-        let after = match (consent.windows_after(), self.privacy.provider.hand_back_at()) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let after =
+            [consent.windows_after(), self.privacy.provider.hand_back_at(), self.privacy.provider.desktop_resumed_at()]
+                .into_iter()
+                .flatten()
+                .max();
         after.map(|after| after + self.privacy.settle)
     }
 
@@ -505,6 +518,8 @@ impl PrivacyGate {
             fail_closed: health.fail_closed(),
             takeover: provider.is_takeover_active(),
             hand_back: provider.hand_back(),
+            desktop_generation: provider.desktop().generation(),
+            desktop_resume: provider.desktop_resume(),
             revision: provider.policy().load().revision(),
             serial: provider.windows().map(|windows| windows.load().serial()),
             frame: health.frame_mask(),
@@ -524,10 +539,14 @@ impl PrivacyGate {
         passwords: &mut Option<(Query, Instant, Reading)>,
     ) -> Result<(), PlatformError> {
         *self.noted.lock().unwrap_or_else(|e| e.into_inner()) = BlockDetail::default();
+        let provider = &self.privacy.provider;
+        let desktop = provider.desktop().poll();
+        if desktop.access == DesktopAccess::SwitchedAway || consent.outlived_desktop(desktop.generation) {
+            return Err(PlatformError::DesktopPaused);
+        }
         if let Held::Known { uncertain: true, .. } = input.held {
             return blocked(BlockReason::ReleaseUncertain);
         }
-        let provider = &self.privacy.provider;
         let state = provider.policy().load();
         if provider.shield_failure(&state, self.privacy.max_snapshot_age).is_some() {
             return blocked(BlockReason::MaskSourceUnavailable);
@@ -589,6 +608,21 @@ impl PrivacyGate {
                 }
             }
             provider.clear_hand_back_if_settled(hb);
+        }
+        if let Some(resume) = provider.desktop_resume() {
+            if provider.requires_video_keyframe() && provider.health().keyframe_epoch() < resume.epoch {
+                return blocked(BlockReason::WindowTrackingUnavailable);
+            }
+            if provider.windows().is_some() {
+                let settled = snapshot.as_deref().is_some_and(|snap| {
+                    snap.taken_at() >= resume.at + self.privacy.settle
+                        && snap.check_fresh(now, self.privacy.max_snapshot_age).is_ok()
+                });
+                if !settled {
+                    return blocked(BlockReason::WindowTrackingUnavailable);
+                }
+            }
+            provider.clear_desktop_resume_if_settled(resume);
         }
         let guards = provider.policy().guards(&self.display, now, now);
         let enforced = provider

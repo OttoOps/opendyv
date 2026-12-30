@@ -25,13 +25,14 @@ use opendyv_auth::{
 };
 use opendyv_platform::{
     AppPolicyMode, AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot,
-    BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery,
-    DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop, GhostPreview,
-    GhostTarget, H264ScreenCapturer, InputApproval, InputBackendKind, InputGate, InputOutcome, InputPrivacy, Lens,
-    LensSlot, LensSource, LensTarget, MissingSource, OverlayLink, OverlayState, PictureSize, PlatformError, PolicyEdit,
-    PolicyOrigin, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle, PrivacyPolicyState, RegionKind, RuleMode,
-    ScreenGuards, Shield, Unavailable, WindowRect, WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker,
-    WindowTrackingCapability, detect_display_server, detect_input_backend, list_displays_detailed, staleness_limit,
+    BlockDetail, BlockReason, ConfirmationRequest, DesktopAccess, DesktopCommandExecutor, DesktopHook, DesktopOverlay,
+    DisplayDiscovery, DisplayInfo, EncodedAudioFrame, EncodedVideoFrame, ExecutorConfig, FOCUS_SETTLE, GhostDesktop,
+    GhostPreview, GhostTarget, H264ScreenCapturer, InputApproval, InputBackendKind, InputGate, InputOutcome,
+    InputPrivacy, Lens, LensSlot, LensSource, LensTarget, MissingSource, OverlayLink, OverlayState, PictureSize,
+    PlatformError, PolicyEdit, PolicyOrigin, PrivacyHealth, PrivacyMaskProvider, PrivacyPolicyHandle,
+    PrivacyPolicyState, RegionKind, RuleMode, ScreenGuards, SessionDesktop, Shield, Unavailable, WindowRect,
+    WindowSnapshotPublisher, WindowSourceUnavailable, WindowTracker, WindowTrackingCapability, detect_display_server,
+    detect_input_backend, list_displays_detailed, staleness_limit,
 };
 use opendyv_protocol::{
     CONFIRM_CONTINUED_OUTPUT, ClientEvent, CloseReason, CommandAppend, CommandBody, CommandExecutionResult,
@@ -57,6 +58,8 @@ const MAX_CANCELLED_COMMANDS: usize = 512;
 const MAX_PREVIEW_BYTES: usize = 4096;
 const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_LOCAL_CONFIRMATIONS: usize = 8;
+/// Poll interval while screen capture is paused on a Windows desktop switch (e.g. UAC).
+const DESKTOP_PAUSE_POLL: Duration = Duration::from_millis(50);
 /// Offset in milliseconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
@@ -420,6 +423,7 @@ struct EventLoopConfig {
     redactor: TokenRedactor,
     end: SessionEnd,
     privacy: Option<PrivacyPolicyHandle>,
+    desktop: SessionDesktop,
     audit_window_titles: bool,
     omit_privacy_stderr_labels: bool,
     lens: Option<Arc<LensSlot>>,
@@ -519,6 +523,40 @@ impl EventLoopConfig {
     /// Whether the curtain was lowered after `at`, so a batch received before then was cut off.
     fn curtain_lowered_since(&self, at: Instant) -> bool {
         self.privacy.as_ref().and_then(|policy| policy.load().resumed_at()).is_some_and(|resumed| resumed > at)
+    }
+
+    fn desktop_transition_hook(&self) -> Arc<DesktopHook> {
+        let observe = self.observe.clone();
+        let quiet_stdout = self.quiet_stdout;
+        let redactor = self.redactor.clone();
+        Arc::new(move |access| {
+            let (stdout_line, event_line) = match access {
+                DesktopAccess::SwitchedAway => {
+                    warn!(
+                        "Session desktop switched away (for example, a UAC prompt or lock screen); \
+                         pausing screen capture and rejecting remote input until the original desktop returns"
+                    );
+                    (
+                        "[desktop] Active desktop switched away (for example, UAC or lock screen). \
+                         Screen capture is paused and remote input is rejected until the desktop returns.",
+                        "Session desktop paused; screen capture paused and remote input rejected until the desktop returns",
+                    )
+                }
+                DesktopAccess::Active => {
+                    info!("Session desktop returned; resuming screen capture and accepting new commands");
+                    (
+                        "[desktop] Session desktop returned. Resuming screen capture and accepting new commands.",
+                        "Session desktop returned; resuming screen capture and accepting new commands",
+                    )
+                }
+            };
+            if !quiet_stdout {
+                println!("{stdout_line}");
+            }
+            if let Some(observe) = &observe {
+                observe(SessionEvent::Log(redactor.safe(event_line)));
+            }
+        })
     }
 
     /// Records a command the privacy gate refused or asked about, on this machine only.
@@ -832,6 +870,9 @@ impl CommandRunner for DesktopCommandExecutor {
 
 trait ScreenCapturer {
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError>;
+    fn desktop(&self) -> Option<SessionDesktop> {
+        None
+    }
     fn stop(&mut self);
 }
 
@@ -902,7 +943,18 @@ impl SessionCapture {
         } else {
             capture.video.set_lens(Arc::clone(privacy.lens()));
         }
-        let frame = capture.frame(cancel)?;
+        let frame = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(PlatformError::Capture("capture shutdown cancelled startup".into()));
+            }
+            match capture.frame(cancel) {
+                Ok(frame) => break frame,
+                Err(PlatformError::DesktopPaused) => {
+                    thread::sleep(DESKTOP_PAUSE_POLL);
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if ghost && (frame.width, frame.height) != (capture.display.width, capture.display.height) {
             info!(
                 "Scaling ghost desktop {}x{} to {}x{} for H.264 video",
@@ -928,6 +980,10 @@ impl ScreenCapturer for SessionCapture {
         Ok(frame)
     }
 
+    fn desktop(&self) -> Option<SessionDesktop> {
+        Some(self.video.desktop().clone())
+    }
+
     fn stop(&mut self) {
         self.video.stop();
     }
@@ -935,9 +991,41 @@ impl ScreenCapturer for SessionCapture {
 
 type CaptureJoin = Arc<Mutex<Option<JoinHandle<Result<()>>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureWake {
+    Start,
+    Stop,
+    Resume,
+}
+
+fn wait_capture_wake(
+    wake_rx: &std::sync::mpsc::Receiver<CaptureWake>,
+    flag: &AtomicBool,
+    timeout: Duration,
+    wake_on_resume: bool,
+) -> bool {
+    if flag.load(Ordering::Acquire) {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match wake_rx.recv_timeout(remaining) {
+            Ok(CaptureWake::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+            Ok(CaptureWake::Resume) if wake_on_resume => return flag.load(Ordering::Acquire),
+            Ok(CaptureWake::Start | CaptureWake::Resume) => {
+                if flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return flag.load(Ordering::Acquire);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return flag.load(Ordering::Acquire),
+        }
+    }
+}
+
 struct CaptureHandle {
     cancel: Arc<AtomicBool>,
-    wake: std::sync::mpsc::Sender<()>,
+    wake: std::sync::mpsc::Sender<CaptureWake>,
     finished: watch::Receiver<()>,
     join: CaptureJoin,
 }
@@ -951,6 +1039,7 @@ impl CaptureHandle {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let (wake, wake_rx) = std::sync::mpsc::channel();
+        let wake_for_resume = wake.clone();
         let (ready_tx, ready) = oneshot::channel();
         let (lifetime, finished) = watch::channel(());
         let handle = thread::Builder::new()
@@ -963,36 +1052,86 @@ impl CaptureHandle {
                     Err(_) if flag.load(Ordering::Acquire) => return Ok(()),
                     opened => opened.context("cannot start screen capture, check permissions or use --no-video")?,
                 };
+                let desktop = capture.desktop();
                 let mut result = Ok(());
-                if ready_tx.send(()).is_ok() && wake_rx.recv().is_ok() {
-                    let mut held = None;
+                let started = ready_tx.send(()).is_ok()
+                    && loop {
+                        match wake_rx.recv() {
+                            Ok(CaptureWake::Start) => break true,
+                            Ok(CaptureWake::Resume) => continue,
+                            Ok(CaptureWake::Stop) | Err(_) => break false,
+                        }
+                    };
+                if started {
+                    let _resume_hook = desktop.as_ref().map(|desktop| {
+                        let hook: Arc<DesktopHook> = Arc::new(move |access| {
+                            if access == DesktopAccess::Active {
+                                let _ = wake_for_resume.send(CaptureWake::Resume);
+                            }
+                        });
+                        desktop.on_transition(&hook);
+                        hook
+                    });
+                    let mut held: Option<(EncodedVideoFrame, u64)> = None;
                     let mut sent_fail_closed = None;
                     while !flag.load(Ordering::Acquire) {
                         let tick = Instant::now();
-                        let frame = held.take().map_or_else(|| capture.frame(&flag), Ok);
+                        let desktop_state = desktop.as_ref().map(SessionDesktop::poll);
+                        if desktop_state.is_some_and(|state| state.access == DesktopAccess::SwitchedAway) {
+                            held = None;
+                            if wait_capture_wake(&wake_rx, &flag, interval.min(DESKTOP_PAUSE_POLL), true) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let current_gen = desktop_state.map_or(0, |state| state.generation);
+                        if held.as_ref().is_some_and(|(_, held_gen)| *held_gen != current_gen) {
+                            held = None;
+                        }
+                        let frame = match held.take() {
+                            Some((frame, _)) => Ok(frame),
+                            None => capture.frame(&flag),
+                        };
                         if flag.load(Ordering::Acquire) {
                             break;
                         }
                         match frame {
                             Ok(frame) => {
+                                let after_state = desktop.as_ref().map(SessionDesktop::poll);
+                                if after_state.is_some_and(|state| {
+                                    state.access == DesktopAccess::SwitchedAway || state.generation != current_gen
+                                }) {
+                                    held = None;
+                                    if wait_capture_wake(&wake_rx, &flag, interval.min(DESKTOP_PAUSE_POLL), true) {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let fail_closed = frame.fail_closed;
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => sent_fail_closed = fail_closed,
                                     Err(mpsc::error::TrySendError::Full(frame))
                                         if frame.is_keyframe || fail_closed != sent_fail_closed =>
                                     {
-                                        held = Some(frame);
+                                        held = Some((frame, current_gen));
                                     }
                                     Err(mpsc::error::TrySendError::Full(_)) => {}
                                     Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
+                            }
+                            Err(PlatformError::DesktopPaused) => {
+                                held = None;
+                                if wait_capture_wake(&wake_rx, &flag, interval.min(DESKTOP_PAUSE_POLL), true) {
+                                    break;
+                                }
+                                continue;
                             }
                             Err(err) => {
                                 result = Err(anyhow!("screen capture stopped: {err}"));
                                 break;
                             }
                         }
-                        if wake_rx.recv_timeout(interval.saturating_sub(tick.elapsed())).is_ok() {
+                        if wait_capture_wake(&wake_rx, &flag, interval.saturating_sub(tick.elapsed()), false) {
                             break;
                         }
                     }
@@ -1006,12 +1145,12 @@ impl CaptureHandle {
     }
 
     fn start(&self) {
-        let _ = self.wake.send(());
+        let _ = self.wake.send(CaptureWake::Start);
     }
 
     fn signal_stop(&self) {
         self.cancel.store(true, Ordering::Release);
-        let _ = self.wake.send(());
+        let _ = self.wake.send(CaptureWake::Stop);
     }
 
     fn join(thread: &CaptureJoin) -> Result<()> {
@@ -3734,6 +3873,8 @@ struct ReadyBatch {
     batch_seq: Option<u64>,
     received_at: Instant,
     received_ntp_ms: u64,
+    received_while_paused: bool,
+    desktop_generation: u64,
     updates: Vec<ReadyUpdate>,
     /// True if a prior confirmation failure or safety denial invalidated non-control commands
     /// that were already queued in this deferred batch.
@@ -3797,6 +3938,7 @@ fn ingest_command_batch(
 ) -> IngestedBatch {
     let received_at = Instant::now();
     let received_ntp_ms = now_ntp_ms();
+    let desktop = config.desktop.poll();
 
     if let Err(reason) = batch_seq_tracker.check_and_advance(batch_seq) {
         warn!(
@@ -3851,6 +3993,8 @@ fn ingest_command_batch(
             batch_seq,
             received_at,
             received_ntp_ms,
+            received_while_paused: desktop.access == DesktopAccess::SwitchedAway,
+            desktop_generation: desktop.generation,
             updates: prepared,
             suppressed: false,
         })
@@ -4870,12 +5014,14 @@ struct SessionVideo<'a> {
     picture: Option<PictureSize>,
     shown: &'a (dyn Fn(PictureSize) + Sync),
     privacy: Option<VideoPrivacy<'a>>,
+    desktop: Option<&'a SessionDesktop>,
 }
 
 struct Sending {
     picture: PictureSize,
     protect_epoch: u64,
     keyframe_epoch: Option<u64>,
+    captured_at: Instant,
     started: bool,
 }
 
@@ -4911,6 +5057,7 @@ impl<'a> SessionVideo<'a> {
             picture: None,
             shown,
             privacy: None,
+            desktop: None,
         }
     }
 
@@ -4919,34 +5066,54 @@ impl<'a> SessionVideo<'a> {
         self
     }
 
+    fn with_desktop(mut self, desktop: &'a SessionDesktop) -> Self {
+        self.desktop = Some(desktop);
+        self
+    }
+
+    fn desktop_blocks(&self, captured_at: Instant) -> bool {
+        let Some(desktop) = self.desktop else { return false };
+        let state = desktop.poll();
+        state.access == DesktopAccess::SwitchedAway || state.resumed_at.is_some_and(|resumed| captured_at < resumed)
+    }
+
+    fn admits(&mut self, frame: &EncodedVideoFrame) -> bool {
+        if self.desktop_blocks(frame.captured_at) {
+            debug!("Dropping video frame captured before or during session desktop pause");
+            return false;
+        }
+        self.privacy.as_mut().is_none_or(|privacy| privacy.admits(frame))
+    }
+
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
-        if self.privacy.as_mut().is_some_and(|privacy| !privacy.admits(&frame)) {
+        if !self.admits(&frame) {
             return;
         }
         self.sending = Some(Sending {
             picture: PictureSize { width: frame.width, height: frame.height },
             protect_epoch: frame.protect_epoch,
             keyframe_epoch: frame.is_keyframe.then_some(frame.protect_epoch),
+            captured_at: frame.captured_at,
             started: false,
         });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
     async fn next_activity(&mut self) -> VideoActivity {
-        if let Some(sent) = &mut self.sending {
-            if !sent.started
-                && let Some(privacy) = &self.privacy
-                && sent.protect_epoch < privacy.health.protect_epoch()
-            {
+        if let Some(sent) = self.sending.as_ref()
+            && !sent.started
+        {
+            let blocked_by_desktop = self.desktop_blocks(sent.captured_at);
+            let blocked_by_privacy =
+                self.privacy.as_ref().is_some_and(|privacy| sent.protect_epoch < privacy.health.protect_epoch());
+            if blocked_by_desktop || blocked_by_privacy {
                 debug!(
-                    frame_epoch = sent.protect_epoch,
-                    epoch = privacy.health.protect_epoch(),
-                    "Dropping a staged video frame before transport write because protection grew"
+                    "Dropping a staged video frame before transport write because desktop paused or protection grew"
                 );
                 self.pending_write = None;
                 self.sending = None;
-            } else {
+            } else if let Some(sent) = &mut self.sending {
                 sent.started = true;
             }
         }
@@ -4968,7 +5135,7 @@ impl<'a> SessionVideo<'a> {
                     self.open = false;
                     return VideoActivity::Closed;
                 };
-                if self.privacy.as_mut().is_none_or(|privacy| privacy.admits(&frame)) {
+                if self.admits(&frame) {
                     return VideoActivity::Frame(frame);
                 }
             }
@@ -5531,12 +5698,14 @@ where
     let mut stdin_open = true;
     let mut batch_seq_tracker = BatchSeqTracker::default();
     let mut stream_tracker = CommandStreamTracker::default();
+    let _desktop_hook = config.desktop_transition_hook();
+    config.desktop.on_transition(&_desktop_hook);
     let shown = |picture: PictureSize| {
         executor.set_picture_size(picture);
         config.emit(SessionEvent::Picture { width: picture.width, height: picture.height });
     };
     let paused = |paused: Option<Unavailable>| config.privacy_paused(paused);
-    let mut video = SessionVideo::new(frame_rx, &shown);
+    let mut video = SessionVideo::new(frame_rx, &shown).with_desktop(&config.desktop);
     if let Some(policy) = &config.privacy {
         video = video.with_privacy(policy.health(), &paused);
     }
@@ -5857,7 +6026,23 @@ where
                     }
                     config.action(command_seq, cmd);
                     let start_at = Instant::now();
+                    let desktop_state = config.desktop.poll();
+                    let desktop_paused = desktop_state.access == DesktopAccess::SwitchedAway
+                        || batch.received_while_paused
+                        || desktop_state.generation != batch.desktop_generation;
                     let mut res = if !bypasses_batch_suppression(&cmd.kind)
+                        && cmd.kind != CommandKind::TaskFinish
+                        && desktop_paused
+                    {
+                        batch_failed = true;
+                        CommandExecutionResult {
+                            command_id: u.id.clone(),
+                            ok: false,
+                            error: Some(PlatformError::DesktopPaused.to_string()),
+                            output: None,
+                            timing: None,
+                        }
+                    } else if !bypasses_batch_suppression(&cmd.kind)
                         && cmd.kind != CommandKind::TaskFinish
                         && config.curtain_lowered_since(received_at)
                     {
@@ -6711,6 +6896,7 @@ async fn run_on_desktop(
         quiet_stdout: hooks.as_ref().is_some_and(|hooks| hooks.quiet_stdout),
         end: end.clone(),
         privacy: Some(privacy.provider.policy().clone()),
+        desktop: privacy.provider.desktop().clone(),
         audit_window_titles: opts.privacy.audit_window_titles,
         omit_privacy_stderr_labels: opts.privacy.omit_stderr_labels,
         lens: lens_slot,
@@ -6946,6 +7132,7 @@ pub(crate) async fn confirm_procedure() -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) mod consent;
+    mod desktop_pause;
     #[cfg(target_os = "linux")]
     mod ghost;
     mod inbound_audio;
@@ -6993,6 +7180,7 @@ pub(crate) mod tests {
         fail_first_frame: bool,
         video_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         sent_video: watch::Sender<Vec<u8>>,
+        sent_video_frames: Arc<Mutex<Vec<EncodedVideoFrame>>>,
         finished_video: watch::Sender<usize>,
         fail_send_text: Arc<AtomicBool>,
         close_calls: AtomicUsize,
@@ -7031,6 +7219,7 @@ pub(crate) mod tests {
                     fail_first_frame: false,
                     video_gate: Mutex::default(),
                     sent_video: watch::Sender::new(Vec::new()),
+                    sent_video_frames: Arc::default(),
                     finished_video: watch::Sender::new(0),
                     fail_send_text: Arc::new(AtomicBool::new(false)),
                     close_calls: AtomicUsize::new(0),
@@ -7130,6 +7319,7 @@ pub(crate) mod tests {
             let gate = self.video_gate.lock().unwrap().take();
             let fail = self.fail_first_frame;
             let sent = self.sent_video.clone();
+            let frames = Arc::clone(&self.sent_video_frames);
             let finished = self.finished_video.clone();
             async move {
                 if let Some((entered, release)) = gate {
@@ -7140,7 +7330,9 @@ pub(crate) mod tests {
                 if fail {
                     bail!("simulated video failure");
                 }
-                sent.send_modify(|ids| ids.push(*frame.annex_b.last().unwrap()));
+                let last = *frame.annex_b.last().unwrap();
+                frames.lock().unwrap().push(frame);
+                sent.send_modify(|ids| ids.push(last));
                 Ok(())
             }
         }

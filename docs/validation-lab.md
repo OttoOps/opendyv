@@ -1393,3 +1393,56 @@ preview, and the shared video, which you can judge only from what the peer
 says it sees, so record it as the peer's report. A pass in one never stands
 for another. If a command never arrived, record that check as unverified. Omit tokens, account identifiers,
 private paths, screenshots and raw logs.
+
+## Windows 11 UAC desktop-switch smoke checklist
+
+Hosted `windows-latest` CI runs the unit tests and live Windows desktop
+integration tests, and it does not trigger a UAC Secure Desktop switch. Run
+this checklist on an interactive Windows 11 desktop with default UAC settings
+that dim the screen on the Secure Desktop.
+
+Use a disposable Windows 11 account with no private windows open. Start a local
+loopback mock peer with `opendyv-mock --peer --port 9000`, or use a test
+session, and run the built `opendyv.exe` from an unelevated terminal. Open a
+benign Notepad window as the target.
+
+- [ ] **Normal capture pause and resume.** Start
+  `opendyv run --no-audio --no-ice-servers --signaling-url http://127.0.0.1:9000/realtime/sd`
+  with `OPENDYV_ACCESS_TOKEN=synthetic` and `OPENDYV_ACCOUNT_ID` unset. Wait for decoded video frames and confirm
+  Notepad appears in the stream. Trigger a UAC prompt, for example by starting
+  `regedit.exe` from Start, and leave it open for several seconds. Confirm
+  `opendyv` stays connected, logs the desktop pause, and sends zero video frames
+  while the prompt stays open. Dismiss the prompt with **No**. Confirm `opendyv`
+  logs the desktop return, sends a fresh IDR keyframe, and streams new typing in
+  Notepad.
+- [ ] **Layered capture and desktop overlay.** Keep the desktop annotation
+  overlay enabled and have the peer draw a box or pen stroke so Windows capture
+  uses the layered GDI `CAPTUREBLT` path. Trigger a UAC prompt while the
+  annotation is on screen, wait several seconds, and dismiss it. Confirm the
+  session stays connected, the overlay logs no permanent window close, and zero
+  frames leave during the prompt. Confirm the annotation repaints on screen and
+  appears in the resumed video stream after the desktop returns.
+- [ ] **Remote input rejection and no replay.** While a UAC prompt is active,
+  send remote `move`, `click`, `type`, and `hotkey` commands from the peer.
+  Confirm every command fails with a desktop-paused error and produces zero
+  pointer movement or keystrokes in Notepad during or after the prompt. In a
+  second pass, send `hold shift` or start a multi-command batch containing
+  `sleep` followed by `type` before triggering UAC. Confirm `opendyv` emits zero
+  input events while switched away, releases Shift once the original desktop
+  returns, rejects the queued post-sleep command without replay, and executes a
+  new command sent after UAC closes.
+- [ ] **Stoppable during UAC.** Trigger a UAC prompt during a live session and
+  send a remote `stop` command from the peer while the prompt stays open.
+  Confirm `opendyv` acknowledges the stop and exits with status zero, with no
+  hang or stray process. Repeat with a local stop using `Ctrl+C` or `/quit` from
+  piped stdin or another console while paused, and confirm the same exit.
+- [ ] **Privacy rules and App Lens preserved.** Repeat a UAC pause and resume
+  with a manual `/curtain` raised, with `--mask-region 0,0,0.5,1.0`, and with
+  `--app-lens notepad.exe`. Confirm a raised `/curtain` stays up after UAC
+  closes, masked regions stay masked on the resumed IDR keyframe, and an active
+  App Lens stays confined to Notepad.
+
+Record the Windows 11 build number, UAC slider level, whether `opendyv.exe` ran
+unelevated or elevated, display scale factor, and a pass, failure, or blocked
+result for each item. Omit tokens, account identifiers, screenshots, and raw
+logs.

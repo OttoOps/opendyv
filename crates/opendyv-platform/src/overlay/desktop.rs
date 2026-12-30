@@ -761,6 +761,91 @@ mod tests {
     }
 
     #[test]
+    fn desktop_switch_pause_keeps_overlay_alive_and_repaints_on_return() {
+        use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+        struct PausingSurface {
+            desktop: crate::desktop::SessionDesktop,
+            switched: Arc<AtomicBool>,
+            shown: bool,
+            desktop_paused: bool,
+            pumps: usize,
+            presents: usize,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl Surface for PausingSurface {
+            fn size(&self) -> (usize, usize) {
+                (64, 36)
+            }
+
+            fn visible(&self) -> bool {
+                self.shown
+            }
+
+            fn pump(&mut self) -> Result<bool, &'static str> {
+                self.pumps += 1;
+                if self.pumps == 2 {
+                    self.switched.store(true, Ordering::Release);
+                } else if self.pumps == 4 {
+                    self.switched.store(false, Ordering::Release);
+                } else if self.pumps >= 6 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                if self.desktop.is_paused() {
+                    self.shown = false;
+                    self.desktop_paused = true;
+                    return Ok(false);
+                }
+                let resumed = std::mem::take(&mut self.desktop_paused);
+                let appeared = !self.shown || resumed;
+                self.shown = true;
+                Ok(appeared)
+            }
+
+            fn present(&mut self, _: &Sheet, _: &[Rect]) -> Result<bool, &'static str> {
+                if self.desktop.is_paused() || !self.shown {
+                    return Ok(false);
+                }
+                self.presents += 1;
+                Ok(true)
+            }
+        }
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&switched);
+        let desktop = crate::desktop::SessionDesktop::with_probe(move || {
+            if flag.load(Ordering::Acquire) {
+                crate::desktop::DesktopAccess::SwitchedAway
+            } else {
+                crate::desktop::DesktopAccess::Active
+            }
+        });
+        let overlay = Arc::new(OverlayState::new());
+        let mut fill = CommandBody::empty(CommandKind::Fill);
+        fill.from = Some(CommandPoint { x: 0.25, y: 0.25 });
+        fill.to = Some(CommandPoint { x: 0.75, y: 0.75 });
+        overlay.apply_command(&fill);
+        let link = OverlayLink::new(PictureSize { width: 64, height: 36 });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut surface = PausingSurface {
+            desktop,
+            switched,
+            shown: true,
+            desktop_paused: false,
+            pumps: 0,
+            presents: 0,
+            stop: Arc::clone(&stop),
+        };
+        let mut shown = None;
+        let outcome =
+            show("test", &mut surface, &mut Sheet::new(Arc::clone(&overlay)), &overlay, &link, &stop, &mut shown);
+        assert_eq!(outcome, Ok(()), "desktop switch pause must not close or lose the overlay surface");
+        assert!(surface.presents >= 2, "overlay must present initially and repaint in full after desktop return");
+        assert!(link.shows_annotations(), "overlay link must report active again after desktop return");
+    }
+
+    #[test]
     fn dirty_areas_merge() {
         let a = Rect { x: 10, y: 20, width: 5, height: 5 };
         let b = Rect { x: 0, y: 22, width: 4, height: 10 };

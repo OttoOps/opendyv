@@ -448,6 +448,29 @@ position on the primary monitor. Repeat after changing the primary display.
 Check microphone input and playback separately using the
 [mock peer](mock-server.md) with a headset.
 
+### Windows desktop switches and UAC
+
+On a visible window station, `opendyv` checks whether its thread desktop is
+still the active input desktop through `GetUserObjectInformationW` with
+`UOI_IO`. If that query fails, it falls back to `OpenInputDesktop` and compares
+desktop names via `UOI_NAME`. When Windows switches away from the session
+desktop, such as during a UAC Secure Desktop prompt or lock screen, `opendyv`
+pauses both normal `xcap` capture and layered GDI `CAPTUREBLT` capture, drops
+queued or mid-switch frames, rejects remote input with a desktop-paused error
+without calling `SendInput`, and pauses the Win32 annotation overlay instead of
+closing it. Unrelated capture errors on the active desktop continue to stop the
+session. Manual `/curtain`, region masks, and App Lens state stay unchanged
+across the pause. When the original desktop returns, `opendyv` releases
+pre-pause held keys or mouse buttons on the restored desktop, resumes video with
+a fresh IDR keyframe, rejects queued pre-pause commands without replay, and
+accepts new commands once focus and video settle.
+
+Hosted `windows-latest` CI verifies the live desktop probe and cross-platform
+transition regression tests, and it does not trigger an interactive UAC Secure
+Desktop switch. Run the
+[Windows 11 UAC desktop-switch smoke checklist](validation-lab.md#windows-11-uac-desktop-switch-smoke-checklist)
+on an interactive Windows 11 desktop to test the live Secure Desktop path.
+
 ## macOS
 
 - **Window tracking**: CoreGraphics (`core_graphics`), using
