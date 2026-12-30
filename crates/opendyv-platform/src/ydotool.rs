@@ -1301,7 +1301,7 @@ impl<R: YdotoolRunner> YdotoolDriver<R> {
 impl<R: YdotoolRunner> Drop for YdotoolDriver<R> {
     fn drop(&mut self) {
         if !self.final_teardown_completed {
-            let _ = self.release_held(&[], ReleasePassKind::FinalTeardown);
+            let _ = self.release_held(&[], ReleasePassKind::FinalTeardown, &|| false);
         }
     }
 }
@@ -1519,7 +1519,12 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
         }
     }
 
-    fn release_held(&mut self, items: &[(HeldInput, Option<u8>)], pass_kind: ReleasePassKind) -> ReleaseOutcome {
+    fn release_held(
+        &mut self,
+        items: &[(HeldInput, Option<u8>)],
+        pass_kind: ReleasePassKind,
+        desktop_paused: &dyn Fn() -> bool,
+    ) -> ReleaseOutcome {
         if pass_kind == ReleasePassKind::FinalTeardown {
             self.final_teardown_completed = true;
         }
@@ -1635,6 +1640,10 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             let mut still_pending: Vec<PlannedReleaseItem> = Vec::new();
 
             for batch in batches {
+                if desktop_paused() {
+                    outcome.desktop_paused = true;
+                    break;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     budget_exhausted = true;
@@ -1722,6 +1731,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             }
 
             let can_retry_in_teardown = pass_kind == ReleasePassKind::FinalTeardown
+                && !outcome.desktop_paused
                 && !budget_exhausted
                 && any_dispatched
                 && !still_pending.is_empty()
@@ -1732,6 +1742,7 @@ impl<R: YdotoolRunner> InputDriver for YdotoolDriver<R> {
             }
 
             if pass_kind == ReleasePassKind::FinalTeardown
+                && !outcome.desktop_paused
                 && !budget_exhausted
                 && still_pending.is_empty()
                 && failed_counts.is_empty()
@@ -2292,7 +2303,7 @@ mod tests {
         assert!(driver.has_uncertain_key_hold(Key::Unicode('a')));
         assert!(!driver.has_uncertain_button_hold() && !driver.has_any_uncertain_modifier_hold());
         assert!(driver.has_any_uncertain_hold());
-        let outcome = driver.release_held(&[], ReleasePassKind::Standard);
+        let outcome = driver.release_held(&[], ReleasePassKind::Standard, &|| false);
         assert!(outcome.first_error.is_none());
         assert!(!driver.has_any_uncertain_hold());
     }
@@ -2321,7 +2332,7 @@ mod tests {
         assert_eq!(driver.pending_cleanup.len(), 2);
         assert!(driver.pending_cleanup.iter().all(|entry| entry.failed_attempts == 1));
         let held = HeldInput::Button(Button::Left);
-        let outcome = driver.release_held(&[(held, Some(2))], ReleasePassKind::Standard);
+        let outcome = driver.release_held(&[(held, Some(2))], ReleasePassKind::Standard, &|| false);
         assert!(outcome.first_error.is_none());
         assert_eq!(outcome.released, [held]);
         assert!(driver.pending_cleanup.is_empty());

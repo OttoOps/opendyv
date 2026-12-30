@@ -5015,6 +5015,8 @@ struct SessionVideo<'a> {
     shown: &'a (dyn Fn(PictureSize) + Sync),
     privacy: Option<VideoPrivacy<'a>>,
     desktop: Option<&'a SessionDesktop>,
+    desktop_rx: Option<watch::Receiver<u64>>,
+    _desktop_hook: Option<Arc<DesktopHook>>,
 }
 
 struct Sending {
@@ -5022,6 +5024,7 @@ struct Sending {
     protect_epoch: u64,
     keyframe_epoch: Option<u64>,
     captured_at: Instant,
+    desktop_generation: u64,
     started: bool,
 }
 
@@ -5058,6 +5061,8 @@ impl<'a> SessionVideo<'a> {
             shown,
             privacy: None,
             desktop: None,
+            desktop_rx: None,
+            _desktop_hook: None,
         }
     }
 
@@ -5067,7 +5072,14 @@ impl<'a> SessionVideo<'a> {
     }
 
     fn with_desktop(mut self, desktop: &'a SessionDesktop) -> Self {
+        let (tx, rx) = watch::channel(0u64);
+        let hook: Arc<DesktopHook> = Arc::new(move |_| {
+            tx.send_modify(|tick| *tick = tick.wrapping_add(1));
+        });
+        desktop.on_transition(&hook);
         self.desktop = Some(desktop);
+        self.desktop_rx = Some(rx);
+        self._desktop_hook = Some(hook);
         self
     }
 
@@ -5075,6 +5087,14 @@ impl<'a> SessionVideo<'a> {
         let Some(desktop) = self.desktop else { return false };
         let state = desktop.poll();
         state.access == DesktopAccess::SwitchedAway || state.resumed_at.is_some_and(|resumed| captured_at < resumed)
+    }
+
+    fn desktop_blocks_sending(&self, sent: &Sending) -> bool {
+        let Some(desktop) = self.desktop else { return false };
+        let state = desktop.poll();
+        state.access == DesktopAccess::SwitchedAway
+            || state.generation != sent.desktop_generation
+            || state.resumed_at.is_some_and(|resumed| sent.captured_at < resumed)
     }
 
     fn admits(&mut self, frame: &EncodedVideoFrame) -> bool {
@@ -5087,57 +5107,110 @@ impl<'a> SessionVideo<'a> {
 
     fn start_write(&mut self, session: &impl SessionTransport, frame: EncodedVideoFrame) {
         debug_assert!(self.pending_write.is_none());
-        if !self.admits(&frame) {
+        let desktop_generation = match self.desktop {
+            Some(desktop) => {
+                let state = desktop.poll();
+                if state.access == DesktopAccess::SwitchedAway
+                    || state.resumed_at.is_some_and(|resumed| frame.captured_at < resumed)
+                {
+                    debug!("Dropping video frame captured before or during session desktop pause");
+                    return;
+                }
+                state.generation
+            }
+            None => 0,
+        };
+        if !self.privacy.as_mut().is_none_or(|privacy| privacy.admits(&frame)) {
             return;
+        }
+        if let Some(rx) = &mut self.desktop_rx {
+            let _ = rx.borrow_and_update();
         }
         self.sending = Some(Sending {
             picture: PictureSize { width: frame.width, height: frame.height },
             protect_epoch: frame.protect_epoch,
             keyframe_epoch: frame.is_keyframe.then_some(frame.protect_epoch),
             captured_at: frame.captured_at,
+            desktop_generation,
             started: false,
         });
         self.pending_write = Some(Box::pin(session.push_video_frame(frame)));
     }
 
     async fn next_activity(&mut self) -> VideoActivity {
-        if let Some(sent) = self.sending.as_ref()
-            && !sent.started
-        {
-            let blocked_by_desktop = self.desktop_blocks(sent.captured_at);
-            let blocked_by_privacy =
-                self.privacy.as_ref().is_some_and(|privacy| sent.protect_epoch < privacy.health.protect_epoch());
+        if let Some(sent) = self.sending.as_ref() {
+            let blocked_by_desktop = self.desktop_blocks_sending(sent);
+            let blocked_by_privacy = !sent.started
+                && self.privacy.as_ref().is_some_and(|privacy| sent.protect_epoch < privacy.health.protect_epoch());
             if blocked_by_desktop || blocked_by_privacy {
-                debug!(
-                    "Dropping a staged video frame before transport write because desktop paused or protection grew"
-                );
+                debug!("Dropping a pending video frame because desktop paused or protection grew");
                 self.pending_write = None;
                 self.sending = None;
             } else if let Some(sent) = &mut self.sending {
                 sent.started = true;
             }
         }
-        if let Some(write) = &mut self.pending_write {
-            let result = write.await;
-            self.pending_write = None;
-            if let Some(sent) = self.sending.take().filter(|_| result.is_ok()) {
-                if let (Some(epoch), Some(privacy)) = (sent.keyframe_epoch, &self.privacy) {
-                    privacy.health.record_keyframe_written(epoch);
-                }
-                if self.picture.replace(sent.picture) != Some(sent.picture) {
-                    (self.shown)(sent.picture);
-                }
-            }
-            VideoActivity::Written(result)
-        } else {
-            loop {
-                let Some(frame) = self.frames.recv().await else {
-                    self.open = false;
-                    return VideoActivity::Closed;
+        enum WriteOutcome {
+            Done(Result<()>),
+            DesktopPaused,
+        }
+        let outcome = if let Some(write) = &mut self.pending_write {
+            let sending_gen = self.sending.as_ref().map_or(0, |s| s.desktop_generation);
+            let sending_captured = self.sending.as_ref().map(|s| s.captured_at);
+            if let (Some(desktop), Some(rx)) = (self.desktop, &mut self.desktop_rx) {
+                let wait_desktop = async {
+                    loop {
+                        let state = desktop.poll();
+                        if state.access == DesktopAccess::SwitchedAway
+                            || state.generation != sending_gen
+                            || sending_captured.zip(state.resumed_at).is_some_and(|(at, resumed)| at < resumed)
+                        {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
                 };
-                if self.admits(&frame) {
-                    return VideoActivity::Frame(frame);
+                tokio::select! {
+                    biased;
+                    () = wait_desktop => Some(WriteOutcome::DesktopPaused),
+                    result = write => Some(WriteOutcome::Done(result)),
                 }
+            } else {
+                Some(WriteOutcome::Done(write.await))
+            }
+        } else {
+            None
+        };
+        match outcome {
+            Some(WriteOutcome::Done(result)) => {
+                self.pending_write = None;
+                let blocked = self.sending.as_ref().is_some_and(|s| self.desktop_blocks_sending(s));
+                if let Some(sent) = self.sending.take().filter(|_| result.is_ok() && !blocked) {
+                    if let (Some(epoch), Some(privacy)) = (sent.keyframe_epoch, &self.privacy) {
+                        privacy.health.record_keyframe_written(epoch);
+                    }
+                    if self.picture.replace(sent.picture) != Some(sent.picture) {
+                        (self.shown)(sent.picture);
+                    }
+                }
+                return VideoActivity::Written(result);
+            }
+            Some(WriteOutcome::DesktopPaused) => {
+                debug!("Cancelling pending video write because session desktop switched");
+                self.pending_write = None;
+                self.sending = None;
+            }
+            None => {}
+        }
+        loop {
+            let Some(frame) = self.frames.recv().await else {
+                self.open = false;
+                return VideoActivity::Closed;
+            };
+            if self.admits(&frame) {
+                return VideoActivity::Frame(frame);
             }
         }
     }

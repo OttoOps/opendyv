@@ -218,6 +218,9 @@ pub(crate) struct ReleaseOutcome {
     /// failed attempts occurred during this call. Budget-skipped inputs are not included.
     pub(crate) failed_attempts: Vec<(HeldInput, u8)>,
     pub(crate) first_error: Option<PlatformError>,
+    /// True when the session desktop switched away before or during held-input cleanup and
+    /// remaining releases were deferred until the original desktop returns.
+    pub(crate) desktop_paused: bool,
 }
 
 pub(crate) trait InputDriver {
@@ -369,18 +372,34 @@ pub(crate) trait InputDriver {
     /// where `Some(0)` marks an already-exhausted hold passed only for physical-key alias
     /// reconciliation) in the given LIFO order along with any driver-side uncertain holds.
     ///
+    /// Stops immediately without dispatching further releases whenever `desktop_paused()` becomes
+    /// true, leaving unreleased items tracked for cleanup once the session desktop returns.
+    ///
     /// Subprocess-backed drivers (such as `ydotool`) override this to batch contiguous compatible
     /// releases under a bounded total cleanup time budget.
-    fn release_held(&mut self, items: &[(HeldInput, Option<u8>)], _pass_kind: ReleasePassKind) -> ReleaseOutcome {
+    fn release_held(
+        &mut self,
+        items: &[(HeldInput, Option<u8>)],
+        _pass_kind: ReleasePassKind,
+        desktop_paused: &dyn Fn() -> bool,
+    ) -> ReleaseOutcome {
         let mut outcome = ReleaseOutcome::default();
         for &(item, remaining) in items {
             if remaining == Some(0) {
                 continue;
             }
+            if desktop_paused() {
+                outcome.desktop_paused = true;
+                break;
+            }
             let res = match item {
                 HeldInput::Button(btn) => self.button(btn, Direction::Release),
                 HeldInput::Key(key) => self.key(key, Direction::Release),
             };
+            if desktop_paused() {
+                outcome.desktop_paused = true;
+                break;
+            }
             match res {
                 Ok(()) => outcome.released.push(item),
                 Err(err) => {
@@ -2814,14 +2833,19 @@ fn release_all_on_driver(
     }
     let max_attempts = driver.max_release_attempts();
     let tracked = held.snapshot_reverse_with_remaining(max_attempts);
-    let outcome = driver.release_held(&tracked, pass_kind);
-    let after = desktop.poll();
-    let switched = after.access == DesktopAccess::SwitchedAway || after.generation != before.generation;
+    let desktop_switched = || {
+        let now = desktop.poll();
+        now.access == DesktopAccess::SwitchedAway || now.generation != before.generation
+    };
+    let outcome = driver.release_held(&tracked, pass_kind, &desktop_switched);
+    let switched = outcome.desktop_paused || desktop_switched();
+    // Record releases that completed cleanly before any desktop switch so they are not re-sent on
+    // return, then mark all remaining unreleased holds uncertain if a switch interrupted cleanup.
+    held.record_release_pass(&outcome);
     if switched {
         held.mark_all_release_uncertain();
         return Err(PlatformError::DesktopPaused);
     }
-    held.record_release_pass(&outcome);
     if let Some(err) = outcome.first_error {
         return Err(err);
     }
@@ -5858,5 +5882,155 @@ mod tests {
         );
 
         std::thread::spawn(move || drop(exec)).join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mid_release_desktop_switch_stops_before_next_release_and_finishes_on_return() {
+        // Case 1: Desktop switches away DURING release 1 of [Button::Left, Key::Control] ->
+        // release 2 (Key::Control) must NOT fire during pause, and on desktop return BOTH
+        // Button::Left (whose release raced the switch) and Key::Control release cleanly.
+        {
+            let (switched, desktop) = test_desktop_toggle();
+            let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), None);
+            assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            assert!(exec.execute("h2", &parse_dsl_line("hold left").unwrap()).await.ok);
+
+            let switch_flag = Arc::clone(&switched);
+            let tripped = Arc::new(AtomicBool::new(false));
+            state.lock().unwrap().on_event = Some(Arc::new(move || {
+                if !tripped.swap(true, Ordering::AcqRel) {
+                    switch_flag.store(true, Ordering::Release);
+                }
+            }));
+
+            assert!(matches!(exec.release_all().await, Err(PlatformError::DesktopPaused)));
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                ],
+                "second release must not be sent after desktop switches away mid-cleanup"
+            );
+
+            state.lock().unwrap().on_event = None;
+            switched.store(false, Ordering::Release);
+            let _ = desktop.poll();
+
+            let resumed_ok = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if state.lock().unwrap().events.len() == 5 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(resumed_ok.is_ok(), "deferred releases did not complete after desktop return");
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                ]
+            );
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+
+        // Case 2: Desktop switches away BETWEEN release 1 (confirmed clean) and release 2 ->
+        // release 2 does NOT fire during pause; on return, only release 2 fires.
+        {
+            let poll_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let switch_at = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let resumed = Arc::new(AtomicBool::new(false));
+            let polls_probe = Arc::clone(&poll_calls);
+            let switch_probe = Arc::clone(&switch_at);
+            let resumed_probe = Arc::clone(&resumed);
+            let desktop = SessionDesktop::with_probe(move || {
+                if resumed_probe.load(Ordering::Acquire) {
+                    return DesktopAccess::Active;
+                }
+                let n = polls_probe.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= switch_probe.load(Ordering::Acquire) {
+                    DesktopAccess::SwitchedAway
+                } else {
+                    DesktopAccess::Active
+                }
+            });
+            let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), None);
+            assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+            assert!(exec.execute("h2", &parse_dsl_line("hold left").unwrap()).await.ok);
+
+            // Polls during release_all:
+            //   1: before = desktop.poll() (Active)
+            //   2: pre-item-1 desktop_switched() (Active) -> dispatches Button::Left release
+            //   3: post-item-1 desktop_switched() (Active) -> records Button::Left released
+            //   4: pre-item-2 desktop_switched() (SwitchedAway!) -> stops before Key::Control!
+            let base_polls = poll_calls.load(Ordering::Acquire);
+            switch_at.store(base_polls + 4, Ordering::Release);
+            assert!(matches!(exec.release_all().await, Err(PlatformError::DesktopPaused)));
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                ],
+                "Key::Control release must not be sent after switch between releases"
+            );
+
+            resumed.store(true, Ordering::Release);
+            let _ = desktop.poll();
+            let resumed_ok = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if state.lock().unwrap().events.len() == 4 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(resumed_ok.is_ok(), "remaining Key::Control hold did not release on return");
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                ]
+            );
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_pause_with_held_input_exits_promptly_without_driver_calls() {
+        let (switched, desktop) = test_desktop_toggle();
+        let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), None);
+        assert!(exec.execute("h1", &parse_dsl_line("hold shift").unwrap()).await.ok);
+        let events_before_pause = state.lock().unwrap().events.len();
+
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+
+        // Shutdown while paused must fail closed with DesktopPaused (so teardown logs/emits its
+        // unreleased-hold warning), emit zero driver calls into the inactive desktop, and drop
+        // cleanly without blocking on desktop return.
+        let res = tokio::time::timeout(Duration::from_secs(2), exec.shutdown())
+            .await
+            .expect("shutdown hung while desktop was paused");
+        assert!(matches!(res, Err(PlatformError::DesktopPaused)));
+        assert_eq!(state.lock().unwrap().events.len(), events_before_pause);
+
+        let dropped =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || drop(exec))).await;
+        assert!(dropped.is_ok(), "dropping executor hung while desktop was paused");
+        dropped.unwrap().unwrap();
+        assert_eq!(state.lock().unwrap().events.len(), events_before_pause);
     }
 }
