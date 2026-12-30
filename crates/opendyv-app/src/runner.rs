@@ -429,6 +429,8 @@ struct EventLoopConfig {
     lens: Option<Arc<LensSlot>>,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
+    #[cfg(test)]
+    desktop_poller_spawn_error: Option<&'static str>,
 }
 
 pub(crate) const CURTAIN_RESUME: &str = "Curtain up. Enter /curtain locally after unlocking to resume.";
@@ -1738,33 +1740,45 @@ struct DesktopPoller {
 }
 
 impl DesktopPoller {
-    fn spawn(desktop: SessionDesktop) -> Option<Self> {
+    fn spawn(desktop: SessionDesktop) -> Result<Option<Self>> {
+        Self::spawn_with(desktop, |run| thread::Builder::new().name("opendyv-desktop".into()).spawn(run))
+    }
+
+    fn spawn_with<S>(desktop: SessionDesktop, spawn_thread: S) -> Result<Option<Self>>
+    where
+        S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         if !desktop.needs_polling() {
-            return None;
+            return Ok(None);
         }
         let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let thread_stop = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("opendyv-desktop".into())
-            .spawn(move || {
-                let (lock, cv) = &*thread_stop;
-                let mut stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !*stopped {
-                    drop(stopped);
-                    let _ = desktop.poll();
-                    let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *guard {
-                        break;
-                    }
-                    let (next, _) = cv
-                        .wait_timeout(guard, DESKTOP_POLL_INTERVAL)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    stopped = next;
+        let thread = spawn_thread(Box::new(move || {
+            let (lock, cv) = &*thread_stop;
+            let mut stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*stopped {
+                drop(stopped);
+                let _ = desktop.poll();
+                let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard {
+                    break;
                 }
-            })
-            .ok()?;
-        Some(Self { stop, thread: Some(thread) })
+                let (next, _) =
+                    cv.wait_timeout(guard, DESKTOP_POLL_INTERVAL).unwrap_or_else(std::sync::PoisonError::into_inner);
+                stopped = next;
+            }
+        }))
+        .context("failed to spawn the session desktop monitor thread")?;
+        Ok(Some(Self { stop, thread: Some(thread) }))
     }
+}
+
+fn spawn_desktop_poller(config: &EventLoopConfig) -> Result<Option<DesktopPoller>> {
+    #[cfg(test)]
+    if let Some(reason) = config.desktop_poller_spawn_error {
+        return DesktopPoller::spawn_with(config.desktop.clone(), |_| Err(std::io::Error::other(reason)));
+    }
+    DesktopPoller::spawn(config.desktop.clone())
 }
 
 impl Drop for DesktopPoller {
@@ -5839,7 +5853,27 @@ where
     let mut stream_tracker = CommandStreamTracker::default();
     let _desktop_hook = config.desktop_transition_hook();
     config.desktop.on_transition(&_desktop_hook);
-    let _desktop_poller = DesktopPoller::spawn(config.desktop.clone());
+    let _desktop_poller = match spawn_desktop_poller(&config) {
+        Ok(poller) => poller,
+        Err(err) => {
+            if let Some(teardown_err) = teardown_session(
+                session,
+                executor,
+                capture,
+                audio,
+                stdin_rx,
+                stdin_handle,
+                &config,
+                &mut pending_events,
+            )
+            .await
+            {
+                warn!("Session teardown after desktop monitor startup failure: {teardown_err}");
+            }
+            config.emit(SessionEvent::Ended { ok: false });
+            return Err(err);
+        }
+    };
     let shown = |picture: PictureSize| {
         executor.set_picture_size(picture);
         config.emit(SessionEvent::Picture { width: picture.width, height: picture.height });
