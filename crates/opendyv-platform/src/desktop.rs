@@ -2,9 +2,11 @@
 //! lock screen) so live sessions pause capture, reject remote input, and resume cleanly when the
 //! original session desktop returns.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread::ThreadId;
 use std::time::Instant;
 
 /// Whether this session's desktop is currently the active input desktop.
@@ -42,8 +44,18 @@ struct Polled {
     state: DesktopState,
 }
 
+#[derive(Default)]
+struct NotifyState {
+    pending: VecDeque<(u64, DesktopAccess)>,
+    delivered_generation: u64,
+    active_thread: Option<ThreadId>,
+    draining_generation: Option<u64>,
+}
+
 struct DesktopInner {
     polled: Mutex<Polled>,
+    notify: Mutex<NotifyState>,
+    notify_cv: Condvar,
     paused: AtomicBool,
     generation: AtomicU64,
     hooks: Mutex<Vec<Weak<DesktopHook>>>,
@@ -101,6 +113,8 @@ impl SessionDesktop {
         Self {
             inner: Arc::new(DesktopInner {
                 polled: Mutex::new(Polled { probe: Box::new(probe), state: DesktopState::default() }),
+                notify: Mutex::new(NotifyState::default()),
+                notify_cv: Condvar::new(),
                 paused: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 hooks: Mutex::new(Vec::new()),
@@ -109,9 +123,13 @@ impl SessionDesktop {
     }
 
     /// Probes the live desktop state, updates the shared transition state if it changed, and
-    /// notifies registered hooks outside all internal locks.
+    /// notifies registered hooks outside all internal locks in strict generation order.
+    ///
+    /// Non-reentrant callers wait until hooks for the returned generation have finished, so a
+    /// `poll()` observing `Active` after a pause never outruns the resume hooks that arm privacy
+    /// and input settle barriers.
     pub fn poll(&self) -> DesktopState {
-        let (state, transitioned) = {
+        let state = {
             let mut polled = self.inner.polled.lock().unwrap_or_else(PoisonError::into_inner);
             let access = (polled.probe)();
             if polled.state.access != access {
@@ -122,12 +140,76 @@ impl SessionDesktop {
                 }
                 self.inner.paused.store(access == DesktopAccess::SwitchedAway, Ordering::Release);
                 self.inner.generation.store(polled.state.generation, Ordering::Release);
-                (polled.state, Some(access))
+                // Lock ordering: always `polled` -> `notify`, never the reverse. Enqueuing while
+                // still holding `polled` guarantees `pending` is strictly monotonic in generation.
+                let mut notify = self.inner.notify.lock().unwrap_or_else(PoisonError::into_inner);
+                notify.pending.push_back((polled.state.generation, access));
+            }
+            polled.state
+        };
+        if state.generation > 0 {
+            self.drain_or_wait(state.generation);
+        }
+        state
+    }
+
+    fn drain_or_wait(&self, target_generation: u64) {
+        let me = std::thread::current().id();
+        let should_drain = {
+            let mut notify = self.inner.notify.lock().unwrap_or_else(PoisonError::into_inner);
+            if notify.active_thread == Some(me) {
+                // Re-entrant `poll()` from inside a hook: any new transition was enqueued above
+                // and will be delivered by this thread's outer drain loop right after the hook.
+                false
             } else {
-                (polled.state, None)
+                loop {
+                    if notify.active_thread.is_none() && !notify.pending.is_empty() {
+                        notify.active_thread = Some(me);
+                        break true;
+                    }
+                    if notify.delivered_generation >= target_generation {
+                        break false;
+                    }
+                    notify = self.inner.notify_cv.wait(notify).unwrap_or_else(PoisonError::into_inner);
+                }
             }
         };
-        if let Some(next) = transitioned {
+        if !should_drain {
+            return;
+        }
+
+        struct DrainGuard<'a>(&'a DesktopInner);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                let mut notify = self.0.notify.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(generation) = notify.draining_generation.take() {
+                    notify.delivered_generation = notify.delivered_generation.max(generation);
+                }
+                notify.active_thread = None;
+                self.0.notify_cv.notify_all();
+            }
+        }
+        let _guard = DrainGuard(&self.inner);
+
+        loop {
+            let next = {
+                let mut notify = self.inner.notify.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(done) = notify.draining_generation.take() {
+                    notify.delivered_generation = notify.delivered_generation.max(done);
+                    self.inner.notify_cv.notify_all();
+                }
+                match notify.pending.pop_front() {
+                    Some((generation, access)) => {
+                        notify.draining_generation = Some(generation);
+                        access
+                    }
+                    None => {
+                        notify.active_thread = None;
+                        self.inner.notify_cv.notify_all();
+                        break;
+                    }
+                }
+            };
             let hooks = {
                 let mut guard = self.inner.hooks.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.retain(|entry| entry.strong_count() > 0);
@@ -137,7 +219,6 @@ impl SessionDesktop {
                 hook(next);
             }
         }
-        state
     }
 
     /// Returns whether the last polled state was [`DesktopAccess::SwitchedAway`], without invoking
@@ -486,6 +567,77 @@ mod tests {
         switched.store(true, Ordering::Release);
         assert_eq!(desktop.poll().generation, 3);
         assert_eq!(seen.lock().unwrap().len(), 2, "dropped weak hooks are pruned");
+    }
+
+    #[test]
+    fn concurrent_polls_deliver_hooks_in_generation_order_and_wait_for_resume_barrier() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&switched);
+        let desktop = SessionDesktop::with_probe(move || {
+            if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+        });
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let resume_armed = Arc::new(AtomicBool::new(false));
+        let (entered_pause_tx, entered_pause_rx) = mpsc::channel();
+        let (release_pause_tx, release_pause_rx) = mpsc::channel();
+        let release_pause_rx = Arc::new(Mutex::new(release_pause_rx));
+
+        let order_hook = Arc::clone(&order);
+        let armed_hook = Arc::clone(&resume_armed);
+        let desktop_in_hook = desktop.clone();
+        let hook: Arc<DesktopHook> = Arc::new(move |access| match access {
+            DesktopAccess::SwitchedAway => {
+                // Re-entrant poll inside a hook must not deadlock.
+                let _ = desktop_in_hook.poll();
+                let _ = entered_pause_tx.send(());
+                let _ = release_pause_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                armed_hook.store(false, Ordering::Release);
+                order_hook.lock().unwrap().push(DesktopAccess::SwitchedAway);
+            }
+            DesktopAccess::Active => {
+                armed_hook.store(true, Ordering::Release);
+                order_hook.lock().unwrap().push(DesktopAccess::Active);
+            }
+        });
+        desktop.on_transition(&hook);
+
+        // Thread 1 transitions Active -> SwitchedAway (gen 1) and stalls inside its pause hook.
+        switched.store(true, Ordering::Release);
+        let d1 = desktop.clone();
+        let t1 = std::thread::spawn(move || d1.poll());
+        entered_pause_rx.recv_timeout(Duration::from_secs(2)).expect("t1 did not enter pause hook");
+
+        // While Thread 1 is stalled inside the pause hook, Thread 2 transitions SwitchedAway -> Active (gen 2).
+        switched.store(false, Ordering::Release);
+        let (t2_done_tx, t2_done_rx) = mpsc::channel();
+        let d2 = desktop.clone();
+        let armed_t2 = Arc::clone(&resume_armed);
+        let t2 = std::thread::spawn(move || {
+            let state = d2.poll();
+            let armed_when_returned = armed_t2.load(Ordering::Acquire);
+            let _ = t2_done_tx.send((state, armed_when_returned));
+        });
+
+        // Thread 2 must wait until Thread 1 finishes pause + resume hooks rather than racing ahead.
+        assert!(
+            t2_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "poll() returning Active must wait for resume hooks to complete"
+        );
+
+        let _ = release_pause_tx.send(());
+        let s1 = t1.join().unwrap();
+        let (s2, armed_when_returned) = t2_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        t2.join().unwrap();
+
+        assert_eq!((s1.access, s1.generation), (DesktopAccess::SwitchedAway, 1));
+        assert_eq!((s2.access, s2.generation), (DesktopAccess::Active, 2));
+        assert!(armed_when_returned, "resume barrier must be armed before Active poll returns");
+        assert!(resume_armed.load(Ordering::Acquire), "late pause hook must never overwrite resume barrier");
+        assert_eq!(*order.lock().unwrap(), [DesktopAccess::SwitchedAway, DesktopAccess::Active]);
     }
 
     #[cfg(target_os = "windows")]

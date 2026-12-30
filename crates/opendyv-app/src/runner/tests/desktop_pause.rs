@@ -572,3 +572,91 @@ async fn session_video_drops_queued_and_pre_resume_frames_during_desktop_pause()
     assert!(matches!(next, VideoActivity::Closed), "staged write must be dropped when paused");
     assert_eq!(*session.finished_video.borrow(), 0, "dropped staged frame must never reach transport");
 }
+
+#[tokio::test]
+async fn session_video_cancels_started_pending_write_on_desktop_pause_and_repoll() {
+    // Case 1: Write has already started and is awaiting the transport when desktop pauses ->
+    // `next_activity` cancels it immediately via the desktop transition watch.
+    {
+        let (switched, desktop) = desktop_toggle();
+        let policy = PrivacyPolicyHandle::default();
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_ev_tx, ev_rx) = mpsc::channel(1);
+        let (session, _closed) = FakeSession::new(ev_rx);
+        let (entered, release) = session.stall_video();
+        let shown = |_picture: PictureSize| {};
+        let pause_cb = |_: Option<Unavailable>| {};
+        let mut video =
+            SessionVideo::new(&mut frame_rx, &shown).with_desktop(&desktop).with_privacy(policy.health(), &pause_cb);
+
+        let frame = EncodedVideoFrame { protect_epoch: 5, captured_at: Instant::now(), ..numbered_frame(10) };
+        video.start_write(&session, frame);
+
+        let switched_bg = Arc::clone(&switched);
+        let desktop_bg = desktop.clone();
+        let dropper = tokio::spawn(async move {
+            entered.await.unwrap();
+            switched_bg.store(true, Ordering::Release);
+            let _ = desktop_bg.poll();
+            // Close the frame channel after pausing so next_activity returns Closed once it drops
+            // the cancelled in-flight write.
+            drop(frame_tx);
+            // Release the stalled transport gate only after the desktop switch; cancelled write
+            // must already be dropped and never finish.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = release.send(());
+        });
+
+        let activity = tokio::time::timeout(Duration::from_secs(2), video.next_activity())
+            .await
+            .expect("started pending write did not cancel promptly on desktop pause");
+        dropper.await.unwrap();
+        assert!(matches!(activity, VideoActivity::Closed), "in-flight write must be cancelled on pause");
+        assert_eq!(*session.finished_video.borrow(), 0, "cancelled write must never finish");
+        assert_eq!(policy.health().keyframe_epoch(), 0, "cancelled write must not record keyframe_epoch");
+    }
+
+    // Case 2: Write has already started, outer select cancels `next_activity`, desktop switches
+    // away and returns, then `next_activity` is polled again -> started pre-pause write is dropped
+    // without resuming or reaching the transport.
+    {
+        let (switched, desktop) = desktop_toggle();
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (_ev_tx, ev_rx) = mpsc::channel(1);
+        let (session, _closed) = FakeSession::new(ev_rx);
+        let (entered, release) = session.stall_video();
+        let shown = |_picture: PictureSize| {};
+        let mut video = SessionVideo::new(&mut frame_rx, &shown).with_desktop(&desktop);
+
+        let pre_pause = EncodedVideoFrame { captured_at: Instant::now(), ..numbered_frame(11) };
+        video.start_write(&session, pre_pause);
+
+        // Poll `next_activity` just long enough to start the transport write (`started = true`),
+        // then cancel the `next_activity` future like an outer `tokio::select!` branch would.
+        tokio::select! {
+            biased;
+            _ = entered => {}
+            _ = video.next_activity() => panic!("stalled write should not complete before release"),
+        }
+
+        // Desktop pauses and resumes before `next_activity` is polled again; release the gate so
+        // the stale write would immediately complete if it were ever polled again.
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        std::thread::sleep(Duration::from_millis(5));
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+        let _ = release.send(());
+
+        let fresh = EncodedVideoFrame { captured_at: Instant::now(), ..numbered_frame(12) };
+        frame_tx.try_send(fresh).unwrap();
+        let VideoActivity::Frame(admitted) = tokio::time::timeout(Duration::from_secs(2), video.next_activity())
+            .await
+            .expect("re-polled next_activity hung")
+        else {
+            panic!("stale started write must be dropped in favor of fresh post-resume frame");
+        };
+        assert_eq!(admitted.annex_b.as_ref(), numbered_frame(12).annex_b.as_ref());
+        assert_eq!(*session.finished_video.borrow(), 0, "stale started write must never complete on repoll");
+    }
+}

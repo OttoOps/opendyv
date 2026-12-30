@@ -463,7 +463,10 @@ session. Manual `/curtain`, region masks, and App Lens state stay unchanged
 across the pause. When the original desktop returns, `opendyv` releases
 pre-pause held keys or mouse buttons on the restored desktop, resumes video with
 a fresh IDR keyframe, rejects queued pre-pause commands without replay, and
-accepts new commands once focus and video settle.
+accepts new commands once focus and video settle. If the session is stopped
+while switched away from the session desktop, `opendyv` exits promptly without
+sending input into the inactive desktop and logs a warning when held keys or
+buttons could not be released during teardown.
 
 Hosted `windows-latest` CI verifies the live desktop probe and cross-platform
 transition regression tests, and it does not trigger an interactive UAC Secure
