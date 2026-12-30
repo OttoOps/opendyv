@@ -110,7 +110,6 @@ pub(crate) struct HandBack {
 pub(crate) struct DesktopResume {
     pub(crate) at: Instant,
     pub(crate) epoch: u64,
-    pub(crate) windows_settled: bool,
 }
 
 /// What `H264ScreenCapturer` masks each frame with: the policy handle, whose [`PrivacyHealth`] it
@@ -166,7 +165,7 @@ fn bind_desktop_hook(
             policy.health().raise_protect_epoch();
             let epoch = policy.health().protect_epoch();
             *desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(DesktopResume { at: Instant::now(), epoch, windows_settled: false });
+                Some(DesktopResume { at: Instant::now(), epoch });
             let hooks = hand_back_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             for hook in hooks.iter().filter_map(Weak::upgrade) {
                 hook();
@@ -330,22 +329,6 @@ impl PrivacyMaskProvider {
         self.desktop_resume().map(|resume| resume.at)
     }
 
-    /// Marks the pending desktop-resume barrier's window refresh settled once a fresh non-failed
-    /// post-settle snapshot is published while the desktop is active, so `WindowRefresh` can
-    /// return to idle on policies without window rules.
-    pub(crate) fn mark_desktop_resume_windows_settled(&self, taken_at: Instant) {
-        if self.desktop.cached_paused() {
-            return;
-        }
-        let mut guard = self.desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(resume) = guard.as_mut()
-            && !resume.windows_settled
-            && taken_at >= resume.at + crate::input::FOCUS_SETTLE
-        {
-            resume.windows_settled = true;
-        }
-    }
-
     /// Clears `resume` once both the post-settle window snapshot and IDR keyframe write have been
     /// observed, leaving any newer desktop-resume barrier untouched.
     pub(crate) fn clear_desktop_resume_if_settled(&self, resume: DesktopResume) {
@@ -437,7 +420,7 @@ impl PrivacyMaskProvider {
         let scope = self.scope.load();
         let policy = state.policy();
         self.hand_back().is_some()
-            || self.desktop_resume().is_some_and(|resume| !resume.windows_settled)
+            || self.desktop_resume().is_some()
             || self.lens.load().is_some_and(|lens| !matches!(lens.target(), LensTarget::PortalWindow))
             || policy.input_gates.needs_windows()
             || state.follows_focus()

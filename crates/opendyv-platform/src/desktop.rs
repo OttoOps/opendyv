@@ -58,6 +58,7 @@ struct DesktopInner {
     notify_cv: Condvar,
     paused: AtomicBool,
     generation: AtomicU64,
+    polls_os: bool,
     hooks: Mutex<Vec<Weak<DesktopHook>>>,
 }
 
@@ -94,11 +95,11 @@ impl SessionDesktop {
         #[cfg(target_os = "windows")]
         {
             let expected_name = win32::current_thread_desktop_name();
-            Self::from_probe(move || win32::probe_session_desktop(expected_name.as_deref()))
+            Self::from_probe(move || win32::probe_session_desktop(expected_name.as_deref()), true)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Self::from_probe(|| DesktopAccess::Active)
+            Self::from_probe(|| DesktopAccess::Active, false)
         }
     }
 
@@ -106,10 +107,10 @@ impl SessionDesktop {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_probe(probe: impl Fn() -> DesktopAccess + Send + Sync + 'static) -> Self {
-        Self::from_probe(probe)
+        Self::from_probe(probe, true)
     }
 
-    fn from_probe(probe: impl Fn() -> DesktopAccess + Send + Sync + 'static) -> Self {
+    fn from_probe(probe: impl Fn() -> DesktopAccess + Send + Sync + 'static, polls_os: bool) -> Self {
         Self {
             inner: Arc::new(DesktopInner {
                 polled: Mutex::new(Polled { probe: Box::new(probe), state: DesktopState::default() }),
@@ -117,9 +118,17 @@ impl SessionDesktop {
                 notify_cv: Condvar::new(),
                 paused: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
+                polls_os,
                 hooks: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// Whether this monitor actively probes live desktop transitions (Windows sessions and
+    /// probe-backed tests) and therefore benefits from background polling when video capture is
+    /// disabled or idle.
+    pub fn needs_polling(&self) -> bool {
+        self.inner.polls_os
     }
 
     /// Probes the live desktop state, updates the shared transition state if it changed, and

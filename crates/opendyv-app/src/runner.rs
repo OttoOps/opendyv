@@ -1726,6 +1726,58 @@ impl Drop for WindowRefresh {
     }
 }
 
+const DESKTOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Background poller for live OS desktop-switch monitors (Windows sessions and probe-backed
+/// tests) so `--no-video` sessions, idle intervals, long sleeps, and pending confirmations still
+/// observe complete `Active -> SwitchedAway -> Active` transitions. Wakes and joins immediately on
+/// drop without waiting for desktop restoration.
+struct DesktopPoller {
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DesktopPoller {
+    fn spawn(desktop: SessionDesktop) -> Option<Self> {
+        if !desktop.needs_polling() {
+            return None;
+        }
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("opendyv-desktop".into())
+            .spawn(move || {
+                let (lock, cv) = &*thread_stop;
+                let mut stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*stopped {
+                    drop(stopped);
+                    let _ = desktop.poll();
+                    let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, DESKTOP_POLL_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stopped = next;
+                }
+            })
+            .ok()?;
+        Some(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for DesktopPoller {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cv.notify_all();
+        if let Some(thread) = self.thread.take() {
+            join_thread_on_drop(thread);
+        }
+    }
+}
+
 async fn connect_with_capture<S, C: ScreenCapturer, F: Future<Output = ()>>(
     no_video: bool,
     interval: Duration,
@@ -4096,6 +4148,7 @@ enum ConfirmDecision {
     Denied { reason: String },
     Unavailable { reason: String },
     Cancelled { safety_blocked: bool },
+    DesktopPaused,
     Exit,
 }
 
@@ -5312,6 +5365,7 @@ async fn wait_for_confirmation<S, F>(
     approved_confirm_ids: &[String],
     prompt: &ConfirmPrompt<'_>,
     remaining_in_batch: &[ReadyUpdate],
+    desktop_generation: u64,
     video: &mut SessionVideo<'_>,
 ) -> ConfirmDecision
 where
@@ -5319,6 +5373,11 @@ where
     F: Future<Output = ()>,
 {
     let config = busy.config;
+    let (desktop_tx, mut desktop_rx) = watch::channel(0u64);
+    let _desktop_hook: Arc<DesktopHook> = Arc::new(move |_| {
+        desktop_tx.send_modify(|tick| *tick = tick.wrapping_add(1));
+    });
+    config.desktop.on_transition(&_desktop_hook);
     let response = async {
         let Some(confirm) = &config.confirm else { return std::future::pending().await };
         if let Some(asked) = prompt.asked {
@@ -5348,6 +5407,10 @@ where
             || busy.pending.has_terminal_session_event()
         {
             return ConfirmDecision::Cancelled { safety_blocked: false };
+        }
+        let desktop_state = config.desktop.poll();
+        if desktop_state.access == DesktopAccess::SwitchedAway || desktop_state.generation != desktop_generation {
+            return ConfirmDecision::DesktopPaused;
         }
         if approved {
             return ConfirmDecision::Approved;
@@ -5391,6 +5454,9 @@ where
             }
             _ = wait_for_closed(busy.closed) => {
                 busy.exit = Some(SessionExit::Closed);
+                continue;
+            }
+            Ok(()) = desktop_rx.changed() => {
                 continue;
             }
             (kind, result) = busy.control_writes.next_completion(), if busy.control_writes.is_active() => {
@@ -5773,6 +5839,7 @@ where
     let mut stream_tracker = CommandStreamTracker::default();
     let _desktop_hook = config.desktop_transition_hook();
     config.desktop.on_transition(&_desktop_hook);
+    let _desktop_poller = DesktopPoller::spawn(config.desktop.clone());
     let shown = |picture: PictureSize| {
         executor.set_picture_size(picture);
         config.emit(SessionEvent::Picture { width: picture.width, height: picture.height });
@@ -6160,6 +6227,7 @@ where
                                 &approved_confirm_ids,
                                 &prompt,
                                 &batch.updates[idx + 1..],
+                                batch.desktop_generation,
                                 &mut video,
                             )
                             .await
@@ -6190,6 +6258,10 @@ where
                                 };
                                 (Some(reason.into()), "confirmation_cancelled")
                             }
+                            ConfirmDecision::DesktopPaused => {
+                                batch_failed = true;
+                                (Some(PlatformError::DesktopPaused.to_string()), "desktop_paused")
+                            }
                             ConfirmDecision::Exit => {
                                 config.cancelled(command_seq, u);
                                 break;
@@ -6217,6 +6289,24 @@ where
                         let mut approvals = Vec::new();
                         let mut asked = None;
                         let (result, interrupted) = loop {
+                            if !bypasses_batch_suppression(&cmd.kind) && cmd.kind != CommandKind::TaskFinish {
+                                let desktop_state = config.desktop.poll();
+                                if desktop_state.access == DesktopAccess::SwitchedAway
+                                    || batch.received_while_paused
+                                    || desktop_state.generation != batch.desktop_generation
+                                {
+                                    break (
+                                        Some(CommandExecutionResult {
+                                            command_id: u.id.clone(),
+                                            ok: false,
+                                            error: Some(PlatformError::DesktopPaused.to_string()),
+                                            output: None,
+                                            timing: None,
+                                        }),
+                                        false,
+                                    );
+                                }
+                            }
                             let (outcome, interrupted) =
                                 busy.execute(&mut video, executor, &u.id, cmd, approved, &approvals).await;
                             let request = match outcome {
@@ -6254,6 +6344,7 @@ where
                                 &approved_confirm_ids,
                                 &prompt,
                                 &batch.updates[idx + 1..],
+                                batch.desktop_generation,
                                 &mut video,
                             )
                             .await;
@@ -6268,6 +6359,18 @@ where
                                 }
                                 ConfirmDecision::Cancelled { safety_blocked } => {
                                     break (Some(cancelled_result(&u.id, safety_blocked || busy.safety_blocked)), true);
+                                }
+                                ConfirmDecision::DesktopPaused => {
+                                    break (
+                                        Some(CommandExecutionResult {
+                                            command_id: u.id.clone(),
+                                            ok: false,
+                                            error: Some(PlatformError::DesktopPaused.to_string()),
+                                            output: None,
+                                            timing: None,
+                                        }),
+                                        false,
+                                    );
                                 }
                                 ConfirmDecision::Exit => break (None, true),
                             }
@@ -6418,6 +6521,7 @@ where
         let _ = tokio::time::timeout(EXIT_REPORT_TIMEOUT, busy.session.send_nack(batch_seq, reason)).await;
     }
     drop(video);
+    drop(_desktop_poller);
     closed_remotely |= matches!(busy.exit, Some(SessionExit::Closed | SessionExit::Terminal(_)));
     let cancelled = matches!(busy.exit, Some(SessionExit::Local));
     let exit_result = match busy.exit {
@@ -12940,6 +13044,7 @@ pub(crate) mod tests {
                 &[String::from("cf1")],
                 &prompt,
                 &[],
+                0,
                 &mut video,
             )
             .await;

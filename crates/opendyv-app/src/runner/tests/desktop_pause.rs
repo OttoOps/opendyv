@@ -117,7 +117,6 @@ async fn capture_startup_and_streaming_cancel_promptly_while_paused() {
     let policy = PrivacyPolicyHandle::default();
     let provider = Arc::new(PrivacyMaskProvider::new(policy).with_desktop(desktop.clone()));
     let pixels = (SIZE.0 * SIZE.1 * 4) as usize;
-    let video = H264ScreenCapturer::from_rgba_source(display(), SIZE.0, FPS, move || Ok(vec![100u8; pixels])).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);
     tokio::spawn(async move {
@@ -127,7 +126,9 @@ async fn capture_startup_and_streaming_cancel_promptly_while_paused() {
     let start_res = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::task::spawn_blocking(move || {
-            SessionCapture::start(video, display(), false, (Arc::default(), None), provider, None, &cancel)
+            let video =
+                H264ScreenCapturer::from_rgba_source(display(), SIZE.0, FPS, move || Ok(vec![100u8; pixels])).unwrap();
+            SessionCapture::start(video, display(), false, (Arc::default(), None), provider, None, &cancel).map(|_| ())
         }),
     )
     .await
@@ -659,4 +660,402 @@ async fn session_video_cancels_started_pending_write_on_desktop_pause_and_repoll
         assert_eq!(admitted.annex_b.as_ref(), numbered_frame(12).annex_b.as_ref());
         assert_eq!(*session.finished_video.borrow(), 0, "stale started write must never complete on repoll");
     }
+}
+
+#[tokio::test]
+async fn resume_barrier_stays_fresh_and_clears_after_idle_delay_without_window_rules() {
+    use opendyv_platform::{
+        DesktopCommandExecutor, ExecutorConfig, InputPrivacy, WindowId, WindowInfo, WindowQuery, WindowRect,
+        WindowSnapshotPublisher, WindowTracker, WindowTrackingCapability,
+    };
+
+    struct StaticTracker(DisplayInfo);
+    impl WindowTracker for StaticTracker {
+        fn capability(&self) -> WindowTrackingCapability {
+            WindowTrackingCapability::Full
+        }
+        fn query(&self) -> std::result::Result<WindowQuery, String> {
+            Ok(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![WindowInfo {
+                    id: WindowId(1),
+                    app_id: Some("org.example.Editor".into()),
+                    bounds: WindowRect::from(&self.0),
+                    is_visible: true,
+                    is_focused: true,
+                    ..WindowInfo::default()
+                }],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            })
+        }
+    }
+
+    let (switched, desktop) = desktop_toggle();
+    let disp = display();
+    // Policy with NO window rules and NO lens (just default privacy + active window tracker).
+    let policy = PrivacyPolicyHandle::default();
+    let windows = WindowSnapshotPublisher::new();
+    let provider = Arc::new(
+        PrivacyMaskProvider::new(policy)
+            .with_desktop(desktop.clone())
+            .with_windows(windows.clone())
+            .with_video_enabled(false),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let control = Arc::new(crate::preferences::WindowRefreshControl::new(tx));
+    // 4 fps -> max_snapshot_age = 500ms, refresh period = 125ms.
+    let refresh = WindowRefresh::spawn(
+        Box::new(StaticTracker(disp.clone())),
+        Arc::clone(&provider),
+        disp.clone(),
+        4,
+        false,
+        control,
+        rx,
+    )
+    .unwrap();
+    let privacy = InputPrivacy {
+        provider: Arc::clone(&provider),
+        max_snapshot_age: Duration::from_millis(500),
+        settle: Duration::from_millis(20),
+    };
+    let exec = DesktopCommandExecutor::new(
+        ExecutorConfig { dry_run: true, display: disp, ghost: None, force_backend: None, privacy: Some(privacy) },
+        Arc::default(),
+    )
+    .unwrap();
+
+    // Pause then resume desktop, then wait LONGER than max_snapshot_age (650ms > 500ms) before
+    // sending the first post-resume command.
+    switched.store(true, Ordering::Release);
+    let _ = desktop.poll();
+    switched.store(false, Ordering::Release);
+    let _ = desktop.poll();
+    assert!(provider.needs_windows(Instant::now()), "tracker must stay active while desktop_resume is pending");
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        provider.needs_windows(Instant::now()),
+        "tracker must remain active past snapshot expiry until the input gate clears desktop_resume"
+    );
+
+    let res = exec.execute("after-idle", &parse_dsl_line("click 20,20").unwrap()).await;
+    assert!(res.ok, "delayed post-resume command must succeed instead of wedging: {:?}", res.error);
+    assert!(
+        !provider.needs_windows(Instant::now()),
+        "window tracker should return to idle once the input gate clears desktop_resume"
+    );
+
+    drop(refresh);
+}
+
+#[tokio::test]
+async fn pending_local_confirmation_rejects_pre_uac_command_after_desktop_switch_without_replay() {
+    use opendyv_platform::{
+        DesktopCommandExecutor, ExecutorConfig, InputGateConfig, InputPrivacy, PrivacyPolicy, PrivacyProfile, WindowId,
+        WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
+    };
+
+    let (switched, desktop) = desktop_toggle();
+    let disp = display();
+    let policy = PrivacyPolicyHandle::new(
+        PrivacyProfile::Default,
+        PrivacyPolicy {
+            input_gates: InputGateConfig { confirm_on_terminal_type: true, ..InputGateConfig::default() },
+            ..PrivacyPolicy::default()
+        },
+    )
+    .unwrap();
+    let windows = WindowSnapshotPublisher::new();
+    let publish_terminal = |pub_: &WindowSnapshotPublisher| {
+        pub_.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![WindowInfo {
+                id: WindowId(7),
+                app_id: Some("org.gnome.Terminal".into()),
+                bounds: WindowRect::from(&disp),
+                is_visible: true,
+                is_focused: true,
+                ..WindowInfo::default()
+            }],
+            shown_workspaces: Vec::new(),
+            focus_known: true,
+            popups_known: true,
+        });
+    };
+    publish_terminal(&windows);
+    let provider = Arc::new(
+        PrivacyMaskProvider::new(policy.clone())
+            .with_desktop(desktop.clone())
+            .with_windows(windows.clone())
+            .with_video_enabled(false),
+    );
+    let privacy = InputPrivacy {
+        provider: Arc::clone(&provider),
+        max_snapshot_age: Duration::from_secs(10),
+        settle: Duration::ZERO,
+    };
+    let executor = DesktopCommandExecutor::new(
+        ExecutorConfig {
+            dry_run: true,
+            display: disp.clone(),
+            ghost: None,
+            force_backend: None,
+            privacy: Some(privacy),
+        },
+        Arc::default(),
+    )
+    .unwrap();
+
+    let (asked_tx, asked_rx) = oneshot::channel::<()>();
+    let asked_once = Arc::new(Mutex::new(Some(asked_tx)));
+    let (approve_tx, approve_rx) = oneshot::channel::<ConfirmResponse>();
+    let approve_slot = Arc::new(Mutex::new(Some(approve_rx)));
+    let windows_after_approve = windows.clone();
+    let disp_after_approve = disp.clone();
+    let confirm: ConfirmHandler = Arc::new(move |_req| {
+        if let Some(tx) = asked_once.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let rx = approve_slot.lock().unwrap().take();
+        let win = windows_after_approve.clone();
+        let d = disp_after_approve.clone();
+        Box::pin(async move {
+            match rx {
+                Some(rx) => rx.await.unwrap_or(ConfirmResponse::Approved),
+                None => {
+                    // Mirror live `WindowRefresh` publishing a post-approval window snapshot.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        win.publish_query(WindowQuery {
+                            taken_at: Instant::now(),
+                            capability: WindowTrackingCapability::Full,
+                            windows: vec![WindowInfo {
+                                id: WindowId(7),
+                                app_id: Some("org.gnome.Terminal".into()),
+                                bounds: WindowRect::from(&d),
+                                is_visible: true,
+                                is_focused: true,
+                                ..WindowInfo::default()
+                            }],
+                            shown_workspaces: Vec::new(),
+                            focus_known: true,
+                            popups_known: true,
+                        });
+                    });
+                    ConfirmResponse::Approved
+                }
+            }
+        })
+    });
+
+    let (ev_tx, ev_rx) = mpsc::channel(8);
+    let (mut session, _closed) = FakeSession::new(ev_rx);
+    let sent_results = Arc::clone(&session.sent_results);
+    let mut results_rx = session.results_count_tx.subscribe();
+    let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+    let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let overlay = OverlayState::new();
+    let config = EventLoopConfig {
+        privacy: Some(policy),
+        desktop: desktop.clone(),
+        confirm: Some(confirm),
+        quiet_stdout: true,
+        ..Default::default()
+    };
+
+    let driver = tokio::spawn(async move {
+        run_managed_session(
+            &mut session,
+            &executor,
+            &overlay,
+            None,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            config,
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    // Send terminal typing command -> blocks waiting for local confirmation.
+    ev_tx
+        .send(ServerEvent::ComputerCommands {
+            batch_seq: Some(1),
+            updates: vec![ready_update(
+                "term-type-1",
+                CommandBody { text: Some("rm -rf /tmp/x".into()), ..CommandBody::empty(CommandKind::Text) },
+            )],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), asked_rx).await.unwrap().unwrap();
+
+    // UAC switches away and returns while confirmation is pending, then user approves late.
+    switched.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    switched.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    publish_terminal(&windows);
+    let _ = approve_tx.send(ConfirmResponse::Approved);
+
+    tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+    {
+        let results = sent_results.lock().unwrap();
+        let res = results.iter().flat_map(|(_, r)| r).find(|r| r.command_id == "term-type-1").unwrap();
+        assert!(!res.ok, "pre-UAC command pending confirmation must not replay after resume");
+        assert!(res.error.as_deref().unwrap_or_default().contains("session desktop paused"), "{:?}", res.error);
+    }
+
+    // A fresh post-resume command succeeds after approving.
+    publish_terminal(&windows);
+    ev_tx
+        .send(ServerEvent::ComputerCommands {
+            batch_seq: Some(2),
+            updates: vec![ready_update(
+                "term-type-2",
+                CommandBody { text: Some("echo ok".into()), ..CommandBody::empty(CommandKind::Text) },
+            )],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 2)).await.unwrap().unwrap();
+    {
+        let results = sent_results.lock().unwrap();
+        let res = results.iter().flat_map(|(_, r)| r).find(|r| r.command_id == "term-type-2").unwrap();
+        assert!(res.ok, "fresh post-resume command must succeed: {:?}", res.error);
+    }
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), driver).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn no_video_session_detects_complete_desktop_switch_during_sleep_and_stops_cleanly_while_paused() {
+    let (switched, desktop) = desktop_toggle();
+    let held_shift = Arc::new(AtomicBool::new(false));
+    let resume_hook_fired = Arc::new(AtomicUsize::new(0));
+    let hook_counter = Arc::clone(&resume_hook_fired);
+    let hook_held = Arc::clone(&held_shift);
+    let resume_hook: Arc<opendyv_platform::DesktopHook> = Arc::new(move |access| {
+        if access == DesktopAccess::Active {
+            hook_held.store(false, Ordering::Release);
+            hook_counter.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+    desktop.on_transition(&resume_hook);
+
+    let (ev_tx, ev_rx) = mpsc::channel(8);
+    let (mut session, _closed) = FakeSession::new(ev_rx);
+    let sent_results = Arc::clone(&session.sent_results);
+    let mut results_rx = session.results_count_tx.subscribe();
+    let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+    let (_stdin_tx, mut stdin_rx) = mpsc::channel(4);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let runner = Arc::new(RecordingRunner::new());
+    let (sleep_entered_tx, sleep_entered_rx) = oneshot::channel();
+    let (sleep_release_tx, sleep_release_rx) = oneshot::channel();
+    *runner.sleep_entered.lock().unwrap() = Some(sleep_entered_tx);
+    *runner.sleep_release.lock().unwrap() = Some(sleep_release_rx);
+
+    let overlay = OverlayState::new();
+    let config = EventLoopConfig { desktop: desktop.clone(), quiet_stdout: true, ..Default::default() };
+    let runner_task = Arc::clone(&runner);
+    let driver = tokio::spawn(async move {
+        // `capture: None` mirrors `--no-video`.
+        run_managed_session(
+            &mut session,
+            runner_task.as_ref(),
+            &overlay,
+            None,
+            None,
+            None,
+            &mut frame_rx,
+            &mut stdin_rx,
+            config,
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    // 1. Idle `--no-video` session with a held modifier: complete UAC cycle with no command
+    //    traffic must still be observed by `DesktopPoller` so the resume hook releases the hold.
+    ev_tx
+        .send(ServerEvent::ComputerCommands {
+            batch_seq: Some(1),
+            updates: vec![ready_update("hold-no-video", parse_dsl_line("hold shift").unwrap())],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+    held_shift.store(true, Ordering::Release);
+    switched.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    switched.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while held_shift.load(Ordering::Acquire) || resume_hook_fired.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle --no-video DesktopPoller missed complete switch and did not release held shift");
+
+    // 2. Sleeping batch in `--no-video`: complete UAC cycle during Sleep must reject queued work.
+    ev_tx
+        .send(ServerEvent::ComputerCommands {
+            batch_seq: Some(2),
+            updates: vec![
+                ready_update("sleep-no-video", parse_dsl_line("sleep 1000").unwrap()),
+                ready_update(
+                    "type-after-sleep",
+                    CommandBody { text: Some("secret".into()), ..CommandBody::empty(CommandKind::Text) },
+                ),
+            ],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), sleep_entered_rx).await.unwrap().unwrap();
+
+    switched.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    switched.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while resume_hook_fired.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("--no-video DesktopPoller missed complete SwitchedAway -> Active cycle during sleep");
+
+    let _ = sleep_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 2)).await.unwrap().unwrap();
+    {
+        let executed = runner.executed.lock().unwrap();
+        assert_eq!(
+            &*executed,
+            &[("hold-no-video".to_owned(), CommandKind::Hold), ("sleep-no-video".to_owned(), CommandKind::Sleep)]
+        );
+        let results = sent_results.lock().unwrap();
+        let res = results.iter().flat_map(|(_, r)| r).find(|r| r.command_id == "type-after-sleep").unwrap();
+        assert!(!res.ok, "queued command after complete UAC cycle in --no-video must not execute");
+        assert!(res.error.as_deref().unwrap_or_default().contains("session desktop paused"), "{:?}", res.error);
+    }
+
+    // 3. Shutdown while switched away in `--no-video` exits promptly without waiting for return.
+    switched.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
 }
