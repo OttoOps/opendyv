@@ -15,6 +15,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::capture::CaptureGeometry;
+use crate::desktop::{DesktopAccess, DesktopHook, SessionDesktop};
 use crate::display::DisplayInfo;
 use crate::input::BlockReason;
 use crate::lens::{Lens, LensPause, LensSlot, LensTarget};
@@ -101,11 +102,23 @@ pub(crate) struct HandBack {
     pub(crate) epoch: u64,
 }
 
+/// Timestamp and protection epoch recorded when the OS returns to the session desktop after a
+/// desktop switch (such as a Windows UAC Secure Desktop prompt). Input stays blocked briefly
+/// until a fresh post-settle window snapshot (when tracked) and the post-resume IDR keyframe
+/// write complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DesktopResume {
+    pub(crate) at: Instant,
+    pub(crate) epoch: u64,
+    pub(crate) windows_settled: bool,
+}
+
 /// What `H264ScreenCapturer` masks each frame with: the policy handle, whose [`PrivacyHealth`] it
 /// writes, the window tracker's snapshots and the session's [`WindowScope`]. A change to any of
 /// them applies from the next captured frame.
 pub struct PrivacyMaskProvider {
     policy: PrivacyPolicyHandle,
+    desktop: SessionDesktop,
     windows: Option<crate::window_tracking::WindowSnapshotPublisher>,
     scope: ArcSwap<WindowScope>,
     lens: Arc<LensSlot>,
@@ -122,30 +135,68 @@ pub struct PrivacyMaskProvider {
     /// Pending hand-back barrier until both a fresh post-settle window snapshot and the
     /// post-hand-back IDR keyframe write complete.
     hand_back: Mutex<Option<HandBack>>,
+    /// Pending post-desktop-switch resume barrier until a fresh post-settle window snapshot and
+    /// post-resume IDR keyframe write complete.
+    desktop_resume: Arc<Mutex<Option<DesktopResume>>>,
     /// Hooks invoked synchronously when local user takeover begins, releasing held agent input
     /// on live executors immediately.
     takeover_hooks: Mutex<Vec<Weak<CurtainHook>>>,
-    /// Hooks invoked synchronously when local user takeover hands control back, waking the live
-    /// window tracker immediately so the post-hand-back snapshot settles without delay.
-    hand_back_hooks: Mutex<Vec<Weak<CurtainHook>>>,
+    /// Hooks invoked synchronously when local user takeover hands control back or the session
+    /// desktop returns, waking the live window tracker immediately so snapshots settle promptly.
+    hand_back_hooks: Arc<Mutex<Vec<Weak<CurtainHook>>>>,
+    _desktop_hook: Arc<DesktopHook>,
     overlay: AtomicU64,
     overlay_link: ArcSwapOption<OverlayLink>,
     /// When the tracker last read windows for a reveal that follows focus.
     pub(super) followed: Mutex<Option<Instant>>,
 }
 
+fn bind_desktop_hook(
+    desktop: &SessionDesktop,
+    policy: PrivacyPolicyHandle,
+    desktop_resume: Arc<Mutex<Option<DesktopResume>>>,
+    hand_back_hooks: Arc<Mutex<Vec<Weak<CurtainHook>>>>,
+) -> Arc<DesktopHook> {
+    let hook: Arc<DesktopHook> = Arc::new(move |access| match access {
+        DesktopAccess::SwitchedAway => {
+            policy.health().raise_protect_epoch();
+            *desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        DesktopAccess::Active => {
+            policy.health().raise_protect_epoch();
+            let epoch = policy.health().protect_epoch();
+            *desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(DesktopResume { at: Instant::now(), epoch, windows_settled: false });
+            let hooks = hand_back_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            for hook in hooks.iter().filter_map(Weak::upgrade) {
+                hook();
+            }
+        }
+    });
+    desktop.on_transition(&hook);
+    hook
+}
+
 impl PrivacyMaskProvider {
     pub fn new(policy: PrivacyPolicyHandle) -> Self {
         let lens = Arc::new(LensSlot::with_policy(policy.clone()));
+        let desktop = SessionDesktop::for_current_session();
+        let desktop_resume = Arc::new(Mutex::new(None));
+        let hand_back_hooks = Arc::new(Mutex::new(Vec::new()));
+        let desktop_hook =
+            bind_desktop_hook(&desktop, policy.clone(), Arc::clone(&desktop_resume), Arc::clone(&hand_back_hooks));
         Self {
             policy,
+            desktop,
             accessibility: a11y::Probe::default(),
             isolated_wayland: false,
             video_enabled: AtomicBool::new(false),
             takeover_active: AtomicBool::new(false),
             hand_back: Mutex::default(),
+            desktop_resume,
             takeover_hooks: Mutex::default(),
-            hand_back_hooks: Mutex::default(),
+            hand_back_hooks,
+            _desktop_hook: desktop_hook,
             windows: None,
             scope: ArcSwap::from_pointee(WindowScope::default()),
             lens,
@@ -153,6 +204,25 @@ impl PrivacyMaskProvider {
             overlay_link: ArcSwapOption::empty(),
             followed: Mutex::default(),
         }
+    }
+
+    /// Binds this provider to an explicit session desktop monitor (used to share a monitor across
+    /// capture, input, and runner loops, or to drive deterministic transitions in tests).
+    pub fn with_desktop(mut self, desktop: SessionDesktop) -> Self {
+        let desktop_hook = bind_desktop_hook(
+            &desktop,
+            self.policy.clone(),
+            Arc::clone(&self.desktop_resume),
+            Arc::clone(&self.hand_back_hooks),
+        );
+        self.desktop = desktop;
+        self._desktop_hook = desktop_hook;
+        self
+    }
+
+    /// The shared session desktop monitor bound to this provider.
+    pub fn desktop(&self) -> &SessionDesktop {
+        &self.desktop
     }
 
     /// Isolates this provider to a ghost desktop's private bus so accessibility checks never
@@ -250,6 +320,41 @@ impl PrivacyMaskProvider {
         }
     }
 
+    /// Pending post-desktop-switch resume barrier, if the desktop returned and has not yet settled.
+    pub(crate) fn desktop_resume(&self) -> Option<DesktopResume> {
+        *self.desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// When the session desktop last returned from a pause, if still settling.
+    pub(crate) fn desktop_resumed_at(&self) -> Option<Instant> {
+        self.desktop_resume().map(|resume| resume.at)
+    }
+
+    /// Marks the pending desktop-resume barrier's window refresh settled once a fresh non-failed
+    /// post-settle snapshot is published while the desktop is active, so `WindowRefresh` can
+    /// return to idle on policies without window rules.
+    pub(crate) fn mark_desktop_resume_windows_settled(&self, taken_at: Instant) {
+        if self.desktop.cached_paused() {
+            return;
+        }
+        let mut guard = self.desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(resume) = guard.as_mut()
+            && !resume.windows_settled
+            && taken_at >= resume.at + crate::input::FOCUS_SETTLE
+        {
+            resume.windows_settled = true;
+        }
+    }
+
+    /// Clears `resume` once both the post-settle window snapshot and IDR keyframe write have been
+    /// observed, leaving any newer desktop-resume barrier untouched.
+    pub(crate) fn clear_desktop_resume_if_settled(&self, resume: DesktopResume) {
+        let mut guard = self.desktop_resume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some_and(|current| (current.at, current.epoch) == (resume.at, resume.epoch)) {
+            *guard = None;
+        }
+    }
+
     /// The window the session's desktop overlay draws its annotations in, which window rules and
     /// App Lens exempt by exact window id.
     pub fn overlay_window(&self) -> Option<WindowId> {
@@ -332,6 +437,7 @@ impl PrivacyMaskProvider {
         let scope = self.scope.load();
         let policy = state.policy();
         self.hand_back().is_some()
+            || self.desktop_resume().is_some_and(|resume| !resume.windows_settled)
             || self.lens.load().is_some_and(|lens| !matches!(lens.target(), LensTarget::PortalWindow))
             || policy.input_gates.needs_windows()
             || state.follows_focus()
@@ -572,6 +678,9 @@ impl PrivacyMaskProvider {
     }
 
     fn resolve_for_check(&self, display: &DisplayInfo, fps: u32) -> Result<TargetCheckState, BlockReason> {
+        if self.desktop.is_paused() {
+            return Err(BlockReason::CurtainActive);
+        }
         let state = self.policy.load();
         let limit = staleness_limit(fps);
         if self.shield_failure(&state, limit).is_some() {
@@ -912,6 +1021,10 @@ impl MaskStage {
         let health = provider.health();
         let limit = staleness_limit(fps);
         loop {
+            let desktop = provider.desktop().poll();
+            if desktop.access == DesktopAccess::SwitchedAway || desktop.resumed_at.is_some_and(|at| span.from < at) {
+                return Err(PlatformError::DesktopPaused);
+            }
             let epoch = health.protect_epoch();
             let live_lens_revision = active_slot.load().map(|l| l.revision());
             let lens_changed_mid_capture =
@@ -940,6 +1053,11 @@ impl MaskStage {
             {
                 if active_slot.in_transition() || provider.lens().in_transition() || health.protect_epoch() != epoch {
                     continue;
+                }
+                let after_desktop = provider.desktop().poll();
+                if after_desktop.access == DesktopAccess::SwitchedAway || after_desktop.generation != desktop.generation
+                {
+                    return Err(PlatformError::DesktopPaused);
                 }
                 self.current.clear(size);
                 self.fail_closed_transition(None);
@@ -1077,6 +1195,10 @@ impl MaskStage {
                 && (active_slot.in_transition() || provider.lens().in_transition() || health.protect_epoch() != epoch)
             {
                 continue;
+            }
+            let after_desktop = provider.desktop().poll();
+            if after_desktop.access == DesktopAccess::SwitchedAway || after_desktop.generation != desktop.generation {
+                return Err(PlatformError::DesktopPaused);
             }
             self.fail_closed_transition(failure);
             self.geometry = Some(geometry);

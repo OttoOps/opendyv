@@ -11,6 +11,7 @@ use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use std::sync::Arc;
 
 use crate::PlatformError;
+use crate::desktop::{DesktopAccess, SessionDesktop};
 use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize};
 use crate::ghost::GhostPreview;
 use crate::lens::{Lens, LensError, LensPause, LensSlot, LensStep, LensTarget, LensTransform};
@@ -119,6 +120,7 @@ pub struct PipeWireStreamIdentity {
     pub consumer_node_id: Option<u32>,
 }
 
+#[derive(Debug)]
 struct CapturedFrame {
     width: usize,
     height: usize,
@@ -132,6 +134,7 @@ trait CaptureBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
+    fn set_desktop(&mut self, _desktop: SessionDesktop) {}
     fn source_frames_received(&self) -> Option<u64> {
         None
     }
@@ -159,6 +162,7 @@ trait CaptureBackend {
     fn backend_name(&self) -> &'static str;
     fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError>;
     fn stop(&mut self);
+    fn set_desktop(&mut self, _desktop: SessionDesktop) {}
     /// Whether the next captures have to hold layered windows, such as the desktop overlay.
     fn include_layered_windows(&mut self, _include: bool) {}
     fn source_frames_received(&self) -> Option<u64> {
@@ -307,6 +311,9 @@ pub struct H264ScreenCapturer {
     frame_index: u64,
     frames_since_reinit: u64,
     encoded_generation: Option<u64>,
+    session_desktop: SessionDesktop,
+    desktop_paused: bool,
+    encoded_desktop_generation: Option<u64>,
     keyframe_interval: u64,
     last_source_frames_received: Option<u64>,
     teardown_verified: Option<bool>,
@@ -424,6 +431,9 @@ impl H264ScreenCapturer {
             frame_index: 0,
             frames_since_reinit: 0,
             encoded_generation: None,
+            session_desktop: SessionDesktop::for_current_session(),
+            desktop_paused: false,
+            encoded_desktop_generation: None,
             keyframe_interval,
             last_source_frames_received: None,
             teardown_verified: None,
@@ -499,10 +509,25 @@ impl H264ScreenCapturer {
     /// Masks every frame this capturer encodes from now on with `provider`'s policy and sources.
     pub fn set_privacy(&mut self, provider: Arc<PrivacyMaskProvider>) {
         provider.mark_video_enabled();
+        self.set_desktop(provider.desktop().clone());
         if let Some(link) = &self.desktop {
             provider.set_desktop_overlay(Some(link.clone()));
         }
         self.privacy = Some(MaskStage::new(provider));
+    }
+
+    /// Binds this capturer (and its active backend) to `desktop` so desktop switches pause capture
+    /// and discard uncertain frames consistently across capture, input, and privacy.
+    pub fn set_desktop(&mut self, desktop: SessionDesktop) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.set_desktop(desktop.clone());
+        }
+        self.session_desktop = desktop;
+    }
+
+    /// Returns the shared session desktop monitor used by this capturer.
+    pub fn desktop(&self) -> &SessionDesktop {
+        &self.session_desktop
     }
 
     /// Publishes post-redaction RGBA frames to `preview` (after App Lens cropping and privacy
@@ -766,24 +791,42 @@ impl H264ScreenCapturer {
         &mut self,
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
+        let before_desktop = self.session_desktop.poll();
+        if before_desktop.access == DesktopAccess::SwitchedAway {
+            self.desktop_paused = true;
+            return Err(PlatformError::DesktopPaused);
+        }
         self.follow_lens((self.source_width, self.source_height));
         if let Some(stage) = &mut self.privacy {
             stage.before_capture(&self.display, self.fps);
         }
         let captured_at = Instant::now();
         let showed_before = self.desktop.as_ref().is_some_and(OverlayLink::shows_annotations);
-        let (mut frame, received, newest, returned) = {
+        let capture_res = {
             let backend = self
                 .backend
                 .as_mut()
                 .ok_or_else(|| PlatformError::Capture("screen capture has been stopped".into()))?;
             #[cfg(target_os = "windows")]
             backend.include_layered_windows(self.desktop.as_ref().is_some_and(OverlayLink::needs_capture));
-            let frame = backend.capture_rgba(cancel)?;
+            let frame = backend.capture_rgba(cancel);
             let returned = Instant::now();
             self.backend_name = backend.backend_name();
-            (frame, backend.frame_received_at(), backend.retained_frame_is_newest(), returned)
+            frame.map(|frame| (frame, backend.frame_received_at(), backend.retained_frame_is_newest(), returned))
         };
+        let after_capture_desktop = self.session_desktop.poll();
+        if after_capture_desktop.access == DesktopAccess::SwitchedAway
+            || after_capture_desktop.generation != before_desktop.generation
+            || matches!(capture_res, Err(PlatformError::DesktopPaused))
+        {
+            self.desktop_paused = true;
+            return Err(PlatformError::DesktopPaused);
+        }
+        let (mut frame, received, newest, returned) = capture_res?;
+        if received.zip(before_desktop.resumed_at).is_some_and(|(at, resumed)| at < resumed) {
+            self.desktop_paused = true;
+            return Err(PlatformError::DesktopPaused);
+        }
         let span = received.map_or(CaptureSpan { from: captured_at, until: returned }, CaptureSpan::at);
 
         validate_rgba_frame(frame.width, frame.height, &frame.rgba)?;
@@ -868,6 +911,11 @@ impl H264ScreenCapturer {
         } else if self.encoded_generation.is_some_and(|previous| previous != frame.generation) {
             self.request_keyframe();
         }
+        if self.desktop_paused
+            || self.encoded_desktop_generation.is_some_and(|previous| previous != before_desktop.generation)
+        {
+            self.request_keyframe();
+        }
         let lens_revision = lens.as_deref().map(Lens::revision);
         if self.frame_index > 0 && lens_revision != self.encoded_lens {
             self.request_keyframe();
@@ -905,7 +953,7 @@ impl H264ScreenCapturer {
             }
         };
         let decision = match self.privacy.as_mut() {
-            Some(stage) => stage.prepare(
+            Some(stage) => match stage.prepare(
                 &self.display,
                 area,
                 geometry,
@@ -915,9 +963,23 @@ impl H264ScreenCapturer {
                 span,
                 received.filter(|_| newest).map(|_| captured_at),
                 cancel,
-            )?,
+            ) {
+                Ok(decision) => decision,
+                Err(PlatformError::DesktopPaused) => {
+                    self.desktop_paused = true;
+                    return Err(PlatformError::DesktopPaused);
+                }
+                Err(err) => return Err(err),
+            },
             None => FrameDecision::UNMASKED,
         };
+        let before_emit_desktop = self.session_desktop.poll();
+        if before_emit_desktop.access == DesktopAccess::SwitchedAway
+            || before_emit_desktop.generation != before_desktop.generation
+        {
+            self.desktop_paused = true;
+            return Err(PlatformError::DesktopPaused);
+        }
         if decision.keyframe {
             self.request_keyframe();
         }
@@ -1018,6 +1080,12 @@ impl H264ScreenCapturer {
         }
 
         let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        let final_desktop = self.session_desktop.poll();
+        if final_desktop.access == DesktopAccess::SwitchedAway || final_desktop.generation != before_desktop.generation
+        {
+            self.desktop_paused = true;
+            return Err(PlatformError::DesktopPaused);
+        }
         if let Some((revision, updated_at, paint_ms)) = composited_revision {
             self.composited_revision = revision;
             let revision_to_encode_ms = updated_at.map(|at| at.elapsed().as_millis() as u64);
@@ -1033,6 +1101,8 @@ impl H264ScreenCapturer {
         if let Some(stage) = self.privacy.as_mut() {
             stage.commit(decision.epoch);
         }
+        self.desktop_paused = false;
+        self.encoded_desktop_generation = Some(before_desktop.generation);
         self.encoded_generation = Some(frame.generation);
         self.encoded_lens = (decision.plan != FramePlan::Curtain).then_some(lens_revision).flatten();
         self.frame_index += 1;
@@ -1081,6 +1151,27 @@ impl CaptureBackend for ScriptedFrames {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+struct ScriptedSource {
+    source: Box<dyn FnMut() -> Result<Vec<u8>, PlatformError> + Send>,
+    size: (usize, usize),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CaptureBackend for ScriptedSource {
+    fn backend_name(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
+        let rgba = (self.source)()?;
+        let (width, height) = self.size;
+        Ok(CapturedFrame { width, height, rgba, updated_display: None, generation: 0 })
+    }
+
+    fn stop(&mut self) {}
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl H264ScreenCapturer {
     /// Encodes `frames`, RGBA images the size of `display`, one per capture.
     pub fn from_rgba_frames(
@@ -1091,6 +1182,25 @@ impl H264ScreenCapturer {
     ) -> Result<Self, PlatformError> {
         let size = (display.width, display.height);
         let backend = ScriptedFrames { frames: frames.into(), size: (size.0 as usize, size.1 as usize) };
+        let opened = OpenedBackend {
+            backend: Box::new(backend),
+            display,
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            initial_source_size: size,
+        };
+        Self::from_opened(opened, max_width, fps)
+    }
+
+    /// Encodes frames produced on demand by `source` (an RGBA image the size of `display` or an
+    /// injected capture error), for cross-platform tests covering desktop switches and failures.
+    pub fn from_rgba_source(
+        display: DisplayInfo,
+        max_width: u32,
+        fps: u32,
+        source: impl FnMut() -> Result<Vec<u8>, PlatformError> + Send + 'static,
+    ) -> Result<Self, PlatformError> {
+        let size = (display.width, display.height);
+        let backend = ScriptedSource { source: Box::new(source), size: (size.0 as usize, size.1 as usize) };
         let opened = OpenedBackend {
             backend: Box::new(backend),
             display,
@@ -1441,18 +1551,67 @@ fn open_platform_backend_cancellable(
     }
 }
 
+/// Brackets a display capture (normal or Windows layered GDI capture) with [`SessionDesktop`]
+/// checks so a desktop switch before or during the read pauses cleanly and discards any uncertain
+/// pixels, while unrelated capture or geometry errors on an active desktop still surface.
+#[cfg(any(not(target_os = "linux"), test))]
+fn capture_display_frame<D, N, L>(
+    desktop: &SessionDesktop,
+    layered: bool,
+    mut query_display: D,
+    capture_normal: N,
+    capture_layered: L,
+) -> Result<CapturedFrame, PlatformError>
+where
+    D: FnMut() -> Result<DisplayInfo, PlatformError>,
+    N: FnOnce(&DisplayInfo) -> Result<(usize, usize, Vec<u8>), PlatformError>,
+    L: FnOnce(&DisplayInfo) -> Option<Result<Vec<u8>, PlatformError>>,
+{
+    let before_desktop = desktop.poll();
+    if before_desktop.access == DesktopAccess::SwitchedAway {
+        return Err(PlatformError::DesktopPaused);
+    }
+    let capture_result: Result<CapturedFrame, PlatformError> = (|| {
+        let before = query_display()?;
+        let (width, height, rgba) = if layered {
+            match capture_layered(&before) {
+                Some(rgba) => (before.width as usize, before.height as usize, rgba?),
+                None => capture_normal(&before)?,
+            }
+        } else {
+            capture_normal(&before)?
+        };
+        let after = query_display()?;
+        if before != after {
+            return Err(PlatformError::Capture(
+                "display geometry changed during capture; discarding uncertain frame".into(),
+            ));
+        }
+        Ok(CapturedFrame { width, height, rgba, updated_display: Some(after), generation: 0 })
+    })();
+    let after_desktop = desktop.poll();
+    if after_desktop.access == DesktopAccess::SwitchedAway || after_desktop.generation != before_desktop.generation {
+        return Err(PlatformError::DesktopPaused);
+    }
+    capture_result
+}
+
 #[cfg(not(target_os = "linux"))]
 mod xcap_backend {
     use std::sync::atomic::AtomicBool;
 
     use xcap::Monitor;
 
-    use super::{CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, resolve_capture_target};
+    use super::{
+        CaptureBackend, CaptureTarget, CapturedFrame, OpenedBackend, capture_display_frame, resolve_capture_target,
+    };
     use crate::PlatformError;
+    use crate::desktop::SessionDesktop;
     use crate::display::{DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo};
 
     struct XcapMonitorBackend {
         monitor: Option<Monitor>,
+        desktop: SessionDesktop,
         #[cfg(target_os = "windows")]
         layered: bool,
     }
@@ -1479,25 +1638,28 @@ mod xcap_backend {
                 .monitor
                 .as_ref()
                 .ok_or_else(|| PlatformError::Capture("xcap capture backend has been stopped".into()))?;
-            let before = crate::display::xcap_display(monitor)?;
-            let (width, height, rgba) = match self.capture_layered(&before) {
-                Some(rgba) => (before.width as usize, before.height as usize, rgba?),
-                None => {
+            #[cfg(target_os = "windows")]
+            let layered = self.layered;
+            #[cfg(not(target_os = "windows"))]
+            let layered = false;
+            capture_display_frame(
+                &self.desktop,
+                layered,
+                || crate::display::xcap_display(monitor),
+                |_| {
                     let img = monitor.capture_image().map_err(|e| PlatformError::Capture(e.to_string()))?;
-                    (img.width() as usize, img.height() as usize, img.into_raw())
-                }
-            };
-            let after = crate::display::xcap_display(monitor)?;
-            if before != after {
-                return Err(PlatformError::Capture(
-                    "display geometry changed during capture; discarding uncertain frame".into(),
-                ));
-            }
-            Ok(CapturedFrame { width, height, rgba, updated_display: Some(after), generation: 0 })
+                    Ok((img.width() as usize, img.height() as usize, img.into_raw()))
+                },
+                |display| self.capture_layered(display),
+            )
         }
 
         fn stop(&mut self) {
             self.monitor = None;
+        }
+
+        fn set_desktop(&mut self, desktop: SessionDesktop) {
+            self.desktop = desktop;
         }
 
         #[cfg(target_os = "windows")]
@@ -1529,6 +1691,7 @@ mod xcap_backend {
         Ok(OpenedBackend {
             backend: Box::new(XcapMonitorBackend {
                 monitor: Some(monitor),
+                desktop: SessionDesktop::for_current_session(),
                 #[cfg(target_os = "windows")]
                 layered: false,
             }),
@@ -6378,5 +6541,325 @@ mod tests {
             let _ = xproto::destroy_window(&conn2, observer);
             let _ = conn2.sync();
         }
+    }
+
+    #[test]
+    fn capture_display_frame_brackets_normal_and_layered_capture_across_desktop_switches() {
+        use std::sync::atomic::AtomicUsize;
+
+        let display = DisplayInfo {
+            id: 1,
+            name: "Primary".into(),
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let switched = Arc::new(AtomicBool::new(false));
+        let desktop = {
+            let flag = Arc::clone(&switched);
+            SessionDesktop::with_probe(move || {
+                if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+            })
+        };
+        let rgba = vec![120u8; 32 * 32 * 4];
+
+        // 1. Pre-capture pause skips both display queries and capture calls (normal + layered).
+        switched.store(true, Ordering::Release);
+        for layered in [false, true] {
+            let calls = AtomicUsize::new(0);
+            let err = capture_display_frame(
+                &desktop,
+                layered,
+                || {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(display.clone())
+                },
+                |_| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Ok((32, 32, rgba.clone()))
+                },
+                |_| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Some(Ok(rgba.clone()))
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, PlatformError::DesktopPaused), "layered={layered}: {err}");
+            assert_eq!(calls.load(Ordering::Acquire), 0, "layered={layered} must not touch capture while paused");
+        }
+
+        // 2. Mid-capture switch with BitBlt/xcap error maps cleanly to DesktopPaused (normal + layered).
+        for layered in [false, true] {
+            switched.store(false, Ordering::Release);
+            let err = capture_display_frame(
+                &desktop,
+                layered,
+                || Ok(display.clone()),
+                |_| {
+                    switched.store(true, Ordering::Release);
+                    Err(PlatformError::Capture("BitBlt failed".into()))
+                },
+                |_| {
+                    switched.store(true, Ordering::Release);
+                    Some(Err(PlatformError::Capture("Windows refused a copy while capturing layered windows".into())))
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, PlatformError::DesktopPaused), "layered={layered}: {err}");
+        }
+
+        // 3. Mid-capture switch with Ok pixels discards pixels and returns DesktopPaused (normal + layered).
+        for layered in [false, true] {
+            switched.store(false, Ordering::Release);
+            let err = capture_display_frame(
+                &desktop,
+                layered,
+                || Ok(display.clone()),
+                |_| {
+                    switched.store(true, Ordering::Release);
+                    Ok((32, 32, rgba.clone()))
+                },
+                |_| {
+                    switched.store(true, Ordering::Release);
+                    Some(Ok(rgba.clone()))
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, PlatformError::DesktopPaused), "layered={layered}: {err}");
+        }
+
+        // 4. Mid-capture switch-and-return bumps generation and discards uncertain pixels.
+        switched.store(false, Ordering::Release);
+        let err = capture_display_frame(
+            &desktop,
+            true,
+            || Ok(display.clone()),
+            |_| unreachable!(),
+            |_| {
+                switched.store(true, Ordering::Release);
+                let _ = desktop.poll();
+                switched.store(false, Ordering::Release);
+                let _ = desktop.poll();
+                Some(Ok(rgba.clone()))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PlatformError::DesktopPaused), "{err}");
+
+        // 5. Unrelated capture and display-change errors while active still surface unchanged.
+        switched.store(false, Ordering::Release);
+        for layered in [false, true] {
+            let err = capture_display_frame(
+                &desktop,
+                layered,
+                || Ok(display.clone()),
+                |_| Err(PlatformError::Capture("monitor handle invalid".into())),
+                |_| Some(Err(PlatformError::Capture("layered bitmap refused".into()))),
+            )
+            .unwrap_err();
+            assert!(matches!(err, PlatformError::Capture(_)), "layered={layered}: {err}");
+        }
+        let mut query_count = 0usize;
+        let geo_err = capture_display_frame(
+            &desktop,
+            false,
+            || {
+                query_count += 1;
+                Ok(DisplayInfo { width: if query_count == 1 { 32 } else { 64 }, ..display.clone() })
+            },
+            |_| Ok((32, 32, rgba.clone())),
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(matches!(geo_err, PlatformError::Capture(ref msg) if msg.contains("geometry changed")), "{geo_err}");
+
+        // 6. Resuming back to Active captures fresh normal and layered frames cleanly.
+        for layered in [false, true] {
+            let frame = capture_display_frame(
+                &desktop,
+                layered,
+                || Ok(display.clone()),
+                |_| Ok((32, 32, vec![10u8; 32 * 32 * 4])),
+                |_| Some(Ok(vec![20u8; 32 * 32 * 4])),
+            )
+            .unwrap();
+            assert_eq!((frame.width, frame.height), (32, 32));
+            assert_eq!(frame.rgba[0], if layered { 20 } else { 10 });
+        }
+    }
+
+    #[test]
+    fn h264_capturer_pauses_discards_mid_switch_frames_forces_idr_on_resume_and_preserves_privacy() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::privacy::{
+            NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyPolicyHandle, RegionKind, RegionMask, RuleScope,
+        };
+
+        let display = DisplayInfo {
+            id: 1,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 96,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let switched = Arc::new(AtomicBool::new(false));
+        let desktop = {
+            let flag = Arc::clone(&switched);
+            SessionDesktop::with_probe(move || {
+                if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+            })
+        };
+        let policy = PrivacyPolicyHandle::default();
+        policy
+            .update(
+                PolicyEdit::AddRegion(RegionMask {
+                    id: "zone".into(),
+                    label: "Secret".into(),
+                    kind: RegionKind::Exclude,
+                    display: None,
+                    rect: NormalizedRect::new(0.0, 0.0, 0.5, 1.0).unwrap(),
+                    enabled: true,
+                    scope: RuleScope::Session,
+                }),
+                PolicyOrigin::Session,
+            )
+            .unwrap();
+        let provider = Arc::new(PrivacyMaskProvider::new(policy.clone()).with_desktop(desktop.clone()));
+        let pixels = (display.width * display.height * 4) as usize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let flip_during_next = Arc::new(AtomicBool::new(false));
+        let calls_src = Arc::clone(&calls);
+        let fail_src = Arc::clone(&fail_next);
+        let flip_src = Arc::clone(&flip_during_next);
+        let switched_src = Arc::clone(&switched);
+        let mut capturer = H264ScreenCapturer::from_rgba_source(display.clone(), 160, 4, move || {
+            let n = calls_src.fetch_add(1, Ordering::AcqRel);
+            if flip_src.swap(false, Ordering::AcqRel) {
+                switched_src.store(true, Ordering::Release);
+            }
+            if fail_src.swap(false, Ordering::AcqRel) {
+                return Err(PlatformError::Capture("synthetic capture failure".into()));
+            }
+            let shade = if n < 2 { 40 } else { 200 };
+            Ok(vec![shade; pixels])
+        })
+        .unwrap();
+        capturer.set_privacy(Arc::clone(&provider));
+        let preview = GhostPreview::default();
+        capturer.set_preview(preview.clone());
+
+        // Frame 0 (IDR) and Frame 1 (P-frame) encode cleanly while active.
+        let f0 = capturer.capture_and_encode().unwrap();
+        assert!(f0.is_keyframe && inspect_annex_b_frame(&f0.annex_b).has_idr);
+        provider.health().record_keyframe_written(f0.protect_epoch);
+        let f1 = capturer.capture_and_encode().unwrap();
+        assert!(!f1.is_keyframe, "frame 1 is normally a P-frame");
+        let preview_before_pause = preview.latest().expect("preview updated before pause");
+        let calls_before_pause = calls.load(Ordering::Acquire);
+
+        // Mid-capture switch with Ok pixels discards pixels, skips preview publish, and emits DesktopPaused.
+        flip_during_next.store(true, Ordering::Release);
+        assert!(matches!(capturer.capture_and_encode(), Err(PlatformError::DesktopPaused)));
+        assert!(Arc::ptr_eq(&preview.latest().unwrap(), &preview_before_pause));
+        assert_eq!(provider.check_screen(&display, 4), Err(crate::BlockReason::CurtainActive));
+
+        // Subsequent capture calls while paused never invoke backend and leave manual curtain untouched.
+        let calls_after_switch = calls.load(Ordering::Acquire);
+        assert_eq!(calls_after_switch, calls_before_pause + 1);
+        assert!(matches!(capturer.capture_and_encode(), Err(PlatformError::DesktopPaused)));
+        assert_eq!(calls.load(Ordering::Acquire), calls_after_switch);
+        assert!(!policy.load().curtain_active(), "desktop pause must not toggle manual /curtain");
+
+        // Resume back to Active -> first resumed frame MUST be an IDR keyframe with raised protect_epoch.
+        switched.store(false, Ordering::Release);
+        let resumed = capturer.capture_and_encode().unwrap();
+        assert!(resumed.is_keyframe && inspect_annex_b_frame(&resumed.annex_b).has_idr);
+        assert!(resumed.protect_epoch > f1.protect_epoch);
+        assert!(!policy.load().curtain_active());
+        assert_eq!(provider.check_screen(&display, 4), Ok(()));
+        assert!(
+            provider.health().frame_mask().is_some_and(|m| !m.mask.is_empty()),
+            "region mask remains active after desktop resume"
+        );
+
+        // Manual /curtain active before pause stays active after pause/resume.
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        switched.store(true, Ordering::Release);
+        assert!(matches!(capturer.capture_and_encode(), Err(PlatformError::DesktopPaused)));
+        switched.store(false, Ordering::Release);
+        let curtained = capturer.capture_and_encode().unwrap();
+        assert!(curtained.is_keyframe);
+        assert!(policy.load().curtain_active(), "manual /curtain must survive UAC pause/resume");
+
+        // Unrelated capture error while active still surfaces as PlatformError::Capture.
+        fail_next.store(true, Ordering::Release);
+        let err = capturer.capture_and_encode().unwrap_err();
+        assert!(matches!(err, PlatformError::Capture(ref msg) if msg.contains("synthetic capture failure")), "{err}");
+    }
+
+    #[test]
+    fn h264_capturer_rejects_retained_frame_captured_before_desktop_resume() {
+        let display = DisplayInfo {
+            id: 1,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 96,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let switched = Arc::new(AtomicBool::new(false));
+        let desktop = {
+            let flag = Arc::clone(&switched);
+            SessionDesktop::with_probe(move || {
+                if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+            })
+        };
+        let pre_pause_time = Instant::now();
+        let received = ReceivedAt::default();
+        *received.lock().unwrap() = Some(pre_pause_time);
+        let newest = Arc::new(AtomicBool::new(true));
+        let frame = || {
+            Ok(CapturedFrame {
+                width: 160,
+                height: 96,
+                rgba: vec![128u8; 160 * 96 * 4],
+                updated_display: None,
+                generation: 0,
+            })
+        };
+        let backend = MockBackend::new(vec![frame(), frame()], Arc::default()).receiving(&received, &newest);
+        let opened = OpenedBackend {
+            backend: Box::new(backend),
+            display,
+            coordinate_space: DisplayCoordinateSpace::Physical,
+            initial_source_size: (160, 96),
+        };
+        let mut capturer = H264ScreenCapturer::from_opened(opened, 160, 4).unwrap();
+        capturer.set_desktop(desktop.clone());
+
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        std::thread::sleep(Duration::from_millis(5));
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+
+        assert!(
+            matches!(capturer.capture_and_encode(), Err(PlatformError::DesktopPaused)),
+            "retained frame from before desktop resume must be discarded"
+        );
+        *received.lock().unwrap() = Some(Instant::now());
+        let fresh = capturer.capture_and_encode().unwrap();
+        assert!(fresh.is_keyframe, "fresh post-resume frame must encode as IDR");
     }
 }

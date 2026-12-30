@@ -151,11 +151,12 @@ impl<'a> Claim<'a> {
     }
 
     /// The consent the run checks with. It reads windows only from a snapshot taken after
-    /// `sent`, the end of the last input, and after each approval it took.
-    pub(super) fn consent(&self, sent: Option<Instant>) -> Consent {
+    /// `sent`, the end of the last input, and after each approval it took, and binds to the
+    /// session desktop generation observed when the command was accepted.
+    pub(super) fn consent(&self, sent: Option<Instant>, desktop_generation: Option<u64>) -> Consent {
         let approvals = self.0.iter().map(|approval| approval.request.copy()).collect();
         let windows_after = self.0.iter().map(|approval| approval.approved_at).chain(sent).max();
-        Consent { approvals, last: Arc::default(), windows_after, issued: Some(Instant::now()) }
+        Consent { approvals, last: Arc::default(), windows_after, issued: Some(Instant::now()), desktop_generation }
     }
 
     pub(super) fn hand_back(self) {
@@ -193,6 +194,7 @@ pub(crate) struct Consent {
     last: Arc<Mutex<Option<AppKey>>>,
     windows_after: Option<Instant>,
     issued: Option<Instant>,
+    desktop_generation: Option<u64>,
 }
 
 impl Consent {
@@ -206,6 +208,12 @@ impl Consent {
     /// command was cut off by it, so the rest of it never runs.
     pub(super) fn outlived_curtain(&self, resumed_at: Option<Instant>) -> bool {
         matches!((self.issued, resumed_at), (Some(issued), Some(resumed)) if resumed > issued)
+    }
+
+    /// Whether the session desktop switched away (and possibly returned) after this command was
+    /// accepted, so it must be rejected instead of replayed on the resumed desktop.
+    pub(crate) fn outlived_desktop(&self, current_generation: u64) -> bool {
+        self.desktop_generation.is_some_and(|generation| generation != current_generation)
     }
 
     pub(super) fn arrive(&self, app: AppKey) {
@@ -266,7 +274,7 @@ mod tests {
         let request = ConfirmationRequest::new(InputGate::ConfirmOnTerminalType, 1, target).for_command("c");
         let approvals = [request.approve()];
         let first = Claim::take("c", &approvals);
-        assert_eq!(first.consent(None).approvals.len(), 1);
+        assert_eq!(first.consent(None, None).approvals.len(), 1);
         assert!(Claim::take("c", &approvals).0.is_empty());
         first.hand_back();
         assert!(Claim::take("other", &approvals).0.is_empty());

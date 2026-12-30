@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod desktop;
 pub mod display;
 #[cfg(target_os = "windows")]
 mod gdi;
@@ -33,6 +34,7 @@ pub use capture::{
     AnnexBFrameInfo, CaptureGeometry, CaptureSource, CaptureTarget, DisplayStill, EncodedVideoFrame,
     H264ScreenCapturer, H264SpsInfo, capture_still, inspect_annex_b_frame, parse_annex_b_sps,
 };
+pub use desktop::{DesktopAccess, DesktopHook, DesktopState, SessionDesktop};
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize, list_displays, list_displays_detailed,
     primary_display, same_session_display,
@@ -291,6 +293,8 @@ pub enum PlatformError {
     Audio(String),
     #[error("audio unavailable: {0}")]
     AudioUnavailable(String),
+    #[error("session desktop paused: active desktop changed")]
+    DesktopPaused,
     #[error("no display found")]
     NoDisplay,
 }

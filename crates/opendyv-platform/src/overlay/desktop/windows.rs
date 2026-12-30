@@ -10,9 +10,6 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::StationsAndDesktops::{
-    GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, HWND_TOPMOST, IsWindow,
     IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, RemovePropW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -33,39 +30,17 @@ const TITLE: PCWSTR = w!("opendyv annotations");
 /// Tells the shell that a window the size of the display is not a full-screen app, which would
 /// otherwise drop the taskbar behind it and hold back notifications.
 const NOT_FULL_SCREEN: PCWSTR = w!("NonRudeHWND");
-const WSF_VISIBLE: u32 = 1;
 const NO_DESKTOP: &str = "this process runs on no visible Windows desktop to draw on";
 const TOO_LARGE: &str = "the display does not fit Win32 window coordinates";
 const REFUSED: &str = "Windows refused an overlay window request";
 const CLOSED: &str = "the overlay window was closed";
 
 pub(super) fn capability() -> AnnotationCapability {
-    if on_visible_desktop() {
+    if crate::desktop::on_visible_desktop() {
         AnnotationCapability::Available { backend: BACKEND.into() }
     } else {
         AnnotationCapability::Unavailable { reason: NO_DESKTOP.into() }
     }
-}
-
-/// Whether this process can show windows. A service or an SSH session runs on a window station of
-/// its own that nobody sees.
-fn on_visible_desktop() -> bool {
-    let mut flags = USEROBJECTFLAGS::default();
-    // SAFETY: the station handle belongs to the process and is never closed, and `flags` is
-    // writable for the size passed with it.
-    let known = unsafe {
-        GetProcessWindowStation().is_ok_and(|station| {
-            GetUserObjectInformationW(
-                HANDLE(station.0),
-                UOI_FLAGS,
-                Some((&raw mut flags).cast::<c_void>()),
-                size_of::<USEROBJECTFLAGS>() as u32,
-                None,
-            )
-            .is_ok()
-        })
-    };
-    known && flags.dwFlags & WSF_VISIBLE != 0
 }
 
 /// The monitor the window covers. A handle can outlive a layout change or name another monitor
@@ -140,12 +115,13 @@ pub(super) struct LayeredWindow {
     canvas: Canvas,
     place: Place,
     shown: bool,
+    desktop_paused: bool,
     foreground: HWND,
 }
 
 impl LayeredWindow {
     pub(super) fn open(display: &DisplayInfo) -> Result<Self, &'static str> {
-        if !on_visible_desktop() {
+        if !crate::desktop::on_visible_desktop() {
             return Err(NO_DESKTOP);
         }
         let place = Place::find(display)?;
@@ -171,7 +147,7 @@ impl LayeredWindow {
             )
         }
         .map_err(|_| REFUSED)?;
-        let surface = Self { window, canvas, place, shown: true, foreground: HWND::default() };
+        let surface = Self { window, canvas, place, shown: true, desktop_paused: false, foreground: HWND::default() };
         // SAFETY: `window` is alive and owned by this thread.
         unsafe {
             let _ = SetPropW(window, NOT_FULL_SCREEN, Some(HANDLE(ptr::without_provenance_mut(1))));
@@ -257,29 +233,61 @@ impl Surface for LayeredWindow {
                 return Err(CLOSED);
             }
         }
+        if !crate::desktop::is_current_desktop_active() {
+            self.shown = false;
+            self.desktop_paused = true;
+            self.foreground = HWND::default();
+            return Ok(false);
+        }
         if !self.place.unchanged() {
+            if !crate::desktop::is_current_desktop_active() {
+                self.shown = false;
+                self.desktop_paused = true;
+                self.foreground = HWND::default();
+                return Ok(false);
+            }
             return Err(DISPLAY_MOVED);
         }
+        let resumed = std::mem::take(&mut self.desktop_paused);
         let shown = self.on_screen();
-        let appeared = shown && !self.shown;
+        let appeared = shown && (!self.shown || resumed);
         self.shown = shown;
         // SAFETY: takes no arguments.
         let foreground = unsafe { GetForegroundWindow() };
-        if foreground != self.foreground {
+        if resumed || foreground != self.foreground {
             self.foreground = foreground;
-            self.raise()?;
+            if let Err(err) = self.raise() {
+                if !crate::desktop::is_current_desktop_active() {
+                    self.shown = false;
+                    self.desktop_paused = true;
+                    self.foreground = HWND::default();
+                    return Ok(false);
+                }
+                return Err(err);
+            }
         }
         Ok(appeared)
     }
 
     fn present(&mut self, sheet: &Sheet, dirty: &[Rect]) -> Result<bool, &'static str> {
+        if !crate::desktop::is_current_desktop_active() {
+            self.shown = false;
+            self.desktop_paused = true;
+            return Ok(false);
+        }
         if !self.shown || (sheet.width(), sheet.height()) != self.size() {
             return Ok(false);
         }
         let Some(changed) = bounding(dirty) else { return Ok(true) };
         copy_bgra(sheet.rgba(), self.canvas.pixels(), sheet.width(), dirty);
-        self.compose(Some(&changed))?;
-        self.raise()?;
+        if let Err(err) = self.compose(Some(&changed)).and_then(|()| self.raise()) {
+            if !crate::desktop::is_current_desktop_active() {
+                self.shown = false;
+                self.desktop_paused = true;
+                return Ok(false);
+            }
+            return Err(err);
+        }
         Ok(true)
     }
 }

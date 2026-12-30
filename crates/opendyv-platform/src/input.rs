@@ -11,6 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use opendyv_protocol::{CommandBody, CommandExecutionResult, CommandKind, CommandTiming};
 
+use crate::desktop::{DesktopAccess, DesktopHook, SessionDesktop};
 #[cfg(target_os = "linux")]
 use crate::display::DisplayWarnings;
 use crate::display::{DisplayCoordinateSpace, DisplayInfo, PictureSize};
@@ -85,6 +86,10 @@ pub(crate) trait InputGuard {
         Ok(())
     }
 
+    fn check_desktop(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn check_privacy(&self) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -96,8 +101,10 @@ pub(crate) trait InputGuard {
 
     fn before_dispatch(&self) -> Result<(), PlatformError> {
         self.check_cancelled()?;
+        self.check_desktop()?;
         self.check_display()?;
         self.check_privacy()?;
+        self.check_desktop()?;
         self.check_cancelled()
     }
 
@@ -243,6 +250,7 @@ pub(crate) trait InputDriver {
 
     fn location_cancellable(&self, guard: &dyn InputGuard) -> Result<(i32, i32), PlatformError> {
         guard.check_cancelled()?;
+        guard.check_desktop()?;
         self.location()
     }
 
@@ -263,6 +271,7 @@ pub(crate) trait InputDriver {
 
     fn validate_text_cancellable(&self, text: &str, guard: &dyn InputGuard) -> Result<(), PlatformError> {
         guard.check_cancelled()?;
+        guard.check_desktop()?;
         self.validate_text(text)
     }
 
@@ -502,6 +511,8 @@ struct SessionInput<'a> {
     request_dropped: &'a dyn Fn() -> bool,
     teardown: &'a dyn Fn() -> bool,
     display: &'a DisplayInfo,
+    desktop: &'a SessionDesktop,
+    desktop_generation: u64,
     mode: CoordMode,
     discover: &'a DiscoverDisplays,
     approval: Option<&'a Approval<'a>>,
@@ -510,6 +521,14 @@ struct SessionInput<'a> {
 impl InputGuard for SessionInput<'_> {
     fn is_cancelled(&self) -> bool {
         (self.request_dropped)() || (self.teardown)()
+    }
+
+    fn check_desktop(&self) -> Result<(), PlatformError> {
+        let state = self.desktop.poll();
+        if state.access == DesktopAccess::SwitchedAway || state.generation != self.desktop_generation {
+            return Err(PlatformError::DesktopPaused);
+        }
+        Ok(())
     }
 
     fn check_display(&self) -> Result<(), PlatformError> {
@@ -672,6 +691,12 @@ impl HeldState {
         }
     }
 
+    fn mark_all_release_uncertain(&mut self) {
+        for entry in &mut self.items {
+            entry.release_uncertain = true;
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -744,6 +769,7 @@ enum WorkerRequest {
 
 struct WorkerSignals {
     discover: DiscoverDisplays,
+    desktop: SessionDesktop,
     teardown_epoch: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
     driver_initialized: Arc<AtomicBool>,
@@ -766,6 +792,7 @@ impl InputWorker {
         driver_factory: DriverFactory,
         coord_mode: CoordMode,
         discover: DiscoverDisplays,
+        desktop: SessionDesktop,
         signal_keys: SignalKeys,
         gate: Option<Arc<PrivacyGate>>,
         grab: GrabRoute,
@@ -776,6 +803,7 @@ impl InputWorker {
         let driver_initialized = Arc::new(AtomicBool::new(false));
         let signals = WorkerSignals {
             discover,
+            desktop,
             teardown_epoch: Arc::clone(&teardown_epoch),
             shutdown_flag: Arc::clone(&shutdown_flag),
             driver_initialized: Arc::clone(&driver_initialized),
@@ -813,6 +841,22 @@ impl InputWorker {
                 let _ = tx.send(WorkerRequest::ReleaseAll { reply, lens_ack: None });
             }
         }
+    }
+
+    /// Queues a release of any keys or buttons held before a desktop switch once the original
+    /// session desktop returns, without sending any driver events while switched away.
+    fn release_on_desktop_resume(&self) -> Arc<DesktopHook> {
+        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
+        let driver_initialized = Arc::clone(&self.driver_initialized);
+        Arc::new(move |access| {
+            if access == DesktopAccess::Active
+                && driver_initialized.load(Ordering::SeqCst)
+                && let Some(tx) = &tx
+            {
+                let (reply, _) = oneshot::channel();
+                let _ = tx.send(WorkerRequest::ReleaseAll { reply, lens_ack: None });
+            }
+        })
     }
 
     /// Queues a release of what the worker holds ahead of a live App Lens transition and
@@ -898,6 +942,9 @@ impl Drop for InputWorker {
 struct WorkerState {
     backend: InputBackendKind,
     display: DisplayInfo,
+    desktop: SessionDesktop,
+    seen_desktop_generation: u64,
+    pending_lens_acks: Vec<(Arc<LensSlot>, u64)>,
     coord_mode: CoordMode,
     driver: Option<Box<dyn InputDriver>>,
     init_error: Option<String>,
@@ -913,6 +960,7 @@ impl WorkerState {
     fn new(
         backend: InputBackendKind,
         display: DisplayInfo,
+        desktop: SessionDesktop,
         driver_factory: DriverFactory,
         default_coord_mode: CoordMode,
         shutdown_flag: Arc<AtomicBool>,
@@ -930,9 +978,13 @@ impl WorkerState {
 
         #[cfg(not(target_os = "linux"))]
         let GrabRoute {} = grab;
+        let seen_desktop_generation = desktop.generation();
         Self {
             backend,
             display,
+            desktop,
+            seen_desktop_generation,
+            pending_lens_acks: Vec::new(),
             coord_mode,
             driver,
             init_error,
@@ -941,6 +993,12 @@ impl WorkerState {
             gate,
             #[cfg(target_os = "linux")]
             x11_pointer: grab.x11,
+        }
+    }
+
+    fn ack_pending_lens(&mut self) {
+        for (slot, pause) in self.pending_lens_acks.drain(..) {
+            slot.ack_release(pause);
         }
     }
 
@@ -966,15 +1024,9 @@ impl WorkerState {
         teardown: &dyn Fn() -> bool,
         discover: &DiscoverDisplays,
     ) -> Result<Option<String>, PlatformError> {
-        let guard = SessionInput {
-            request_dropped,
-            teardown,
-            display: &self.display,
-            mode: self.coord_mode,
-            discover,
-            approval: None,
-        };
-        guard.check_cancelled()?;
+        if request_dropped() || teardown() {
+            return Err(PlatformError::Input("input command cancelled".into()));
+        }
 
         if !is_input_command(&cmd.kind) {
             return Err(PlatformError::Input(format!(
@@ -983,9 +1035,38 @@ impl WorkerState {
             )));
         }
 
+        let before_desktop = self.desktop.poll();
+        if cmd.kind != CommandKind::Release {
+            if before_desktop.access == DesktopAccess::SwitchedAway
+                || consent.outlived_desktop(before_desktop.generation)
+            {
+                return Err(PlatformError::DesktopPaused);
+            }
+            if before_desktop.generation != self.seen_desktop_generation {
+                self.release_all(ReleasePassKind::Standard)?;
+                let after_release = self.desktop.poll();
+                if after_release.access == DesktopAccess::SwitchedAway
+                    || after_release.generation != before_desktop.generation
+                    || consent.outlived_desktop(after_release.generation)
+                {
+                    return Err(PlatformError::DesktopPaused);
+                }
+            }
+        }
+
         if self.driver.is_none() {
             return Err(self.driver_mut().err().unwrap());
         }
+        let guard = SessionInput {
+            request_dropped,
+            teardown,
+            display: &self.display,
+            desktop: &self.desktop,
+            desktop_generation: before_desktop.generation,
+            mode: self.coord_mode,
+            discover,
+            approval: None,
+        };
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         recheck_held_keys(driver, &mut self.held, &self.signal_keys);
         let window_rules = self.gate.as_ref().is_some_and(|gate| gate.window_rules_active());
@@ -1024,7 +1105,28 @@ impl WorkerState {
             Ok(approval) => {
                 let during = self.signal_keys.before(cmd, &self.held.keys(driver), driver.keys_follow_layout())?;
                 let guard = SessionInput { approval: approval.as_ref(), ..guard };
-                let result = execute_on_driver(driver, &self.display, self.coord_mode, &mut self.held, cmd, &guard);
+                let raw = execute_on_driver(
+                    driver,
+                    &self.display,
+                    self.coord_mode,
+                    &mut self.held,
+                    cmd,
+                    &guard,
+                    &self.desktop,
+                );
+                let result = match raw {
+                    Err(PlatformError::Input(msg)) => {
+                        let after_desktop = self.desktop.poll();
+                        if after_desktop.access == DesktopAccess::SwitchedAway
+                            || after_desktop.generation != before_desktop.generation
+                        {
+                            Err(PlatformError::DesktopPaused)
+                        } else {
+                            Err(PlatformError::Input(msg))
+                        }
+                    }
+                    other => other,
+                };
                 self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), during);
                 result
             }
@@ -1046,7 +1148,9 @@ impl WorkerState {
         if result.as_ref().is_err_and(PlatformError::is_privacy_stop)
             && let Some(driver) = self.driver.as_deref_mut()
         {
-            if let Err(release) = release_all_on_driver(driver, &mut self.held, ReleasePassKind::Standard) {
+            if let Err(release) =
+                release_all_on_driver(driver, &mut self.held, ReleasePassKind::Standard, &self.desktop)
+            {
                 warn!("Failed to release held input after a privacy refusal: {release}");
             }
             self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), None);
@@ -1063,6 +1167,7 @@ impl WorkerState {
     fn release_all(&mut self, pass_kind: ReleasePassKind) -> Result<(), PlatformError> {
         if self.driver.is_none() {
             if self.held.is_empty() {
+                self.ack_pending_lens();
                 return Ok(());
             }
             return Err(self.driver_mut().err().unwrap());
@@ -1070,8 +1175,12 @@ impl WorkerState {
         let driver = self.driver.as_deref_mut().expect("checked driver presence");
         let invalidated = driver.take_invalidated_holds();
         self.held.apply_invalidation(invalidated);
-        let result = release_all_on_driver(driver, &mut self.held, pass_kind);
+        let result = release_all_on_driver(driver, &mut self.held, pass_kind, &self.desktop);
         self.signal_keys.after(&self.held.keys(driver), driver.keys_follow_layout(), None);
+        if result.is_ok() {
+            self.seen_desktop_generation = self.desktop.generation();
+            self.ack_pending_lens();
+        }
         result
     }
 }
@@ -1097,6 +1206,7 @@ fn run_input_worker(
     let mut state = WorkerState::new(
         backend,
         display,
+        signals.desktop,
         driver_factory,
         coord_mode,
         signals.shutdown_flag,
@@ -1148,10 +1258,12 @@ fn run_input_worker(
             }
             WorkerRequest::ReleaseAll { reply, lens_ack } => {
                 let res = state.release_all(ReleasePassKind::Standard);
-                if res.is_ok()
-                    && let Some((slot, pause)) = lens_ack
-                {
-                    slot.ack_release(pause);
+                if let Some((slot, pause)) = lens_ack {
+                    match &res {
+                        Ok(()) => slot.ack_release(pause),
+                        Err(PlatformError::DesktopPaused) => state.pending_lens_acks.push((slot, pause)),
+                        Err(_) => {}
+                    }
                 }
                 let _ = reply.send(res);
             }
@@ -1248,6 +1360,7 @@ fn is_input_command(kind: &CommandKind) -> bool {
 /// `CurrentThread` runtime it signals shutdown without blocking the runtime's sole thread.
 pub struct DesktopCommandExecutor {
     config: ExecutorConfig,
+    desktop: SessionDesktop,
     backend: InputBackendKind,
     coord_mode: CoordMode,
     gate: Option<Arc<PrivacyGate>>,
@@ -1260,6 +1373,7 @@ pub struct DesktopCommandExecutor {
     released_lens_pauses: AtomicU64,
     user_takeover: AtomicBool,
     _curtain: Option<Arc<CurtainHook>>,
+    _desktop_hook: Option<Arc<DesktopHook>>,
     _lens_hook: Option<Arc<LensReleaseHook>>,
     _lens_input: Option<LensInputGuard>,
 }
@@ -1299,6 +1413,7 @@ impl DesktopCommandExecutor {
                     discover,
                     None,
                     GrabRoute::default(),
+                    None,
                 );
             }
         }
@@ -1322,7 +1437,9 @@ impl DesktopCommandExecutor {
                 .flatten()
                 .map(x11_pointer::xtest_route),
         };
-        Self::new_with_resolved_backend(config, server, backend, overlay, factory, coord_mode, discover, tty, grab)
+        Self::new_with_resolved_backend(
+            config, server, backend, overlay, factory, coord_mode, discover, tty, grab, None,
+        )
     }
 
     #[cfg(test)]
@@ -1333,6 +1450,38 @@ impl DesktopCommandExecutor {
         coord_mode: CoordMode,
     ) -> Result<Self, PlatformError> {
         Self::new_with_terminal(config, overlay, driver_factory, coord_mode, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_driver_factory_and_desktop(
+        config: ExecutorConfig,
+        overlay: Arc<OverlayState>,
+        driver_factory: DriverFactory,
+        coord_mode: CoordMode,
+        desktop: SessionDesktop,
+    ) -> Result<Self, PlatformError> {
+        let server = detect_display_server();
+        let backend = if config.dry_run {
+            InputBackendKind::DryRun
+        } else {
+            config.force_backend.unwrap_or_else(|| detect_input_backend(server))
+        };
+        let display = config.display.clone();
+        let discover = Arc::new(move || {
+            Ok(crate::DisplayDiscovery::with_authority(vec![display.clone()], coord_mode.layout().1, true))
+        });
+        Self::new_with_resolved_backend(
+            config,
+            server,
+            backend,
+            overlay,
+            driver_factory,
+            coord_mode,
+            discover,
+            None,
+            GrabRoute::default(),
+            Some(desktop),
+        )
     }
 
     #[cfg(test)]
@@ -1387,6 +1536,7 @@ impl DesktopCommandExecutor {
             discover,
             tty,
             grab,
+            None,
         )
     }
 
@@ -1401,6 +1551,7 @@ impl DesktopCommandExecutor {
         discover: DiscoverDisplays,
         tty: Option<Arc<TtySignals>>,
         grab: GrabRoute,
+        desktop_override: Option<SessionDesktop>,
     ) -> Result<Self, PlatformError> {
         #[cfg(target_os = "linux")]
         let perfuncted = (backend == InputBackendKind::LinuxPerfuncted)
@@ -1413,6 +1564,9 @@ impl DesktopCommandExecutor {
             return Err(PlatformError::Input(format!("{backend:?} requires Linux")));
         }
 
+        let desktop = desktop_override
+            .or_else(|| config.privacy.as_ref().map(|privacy| privacy.provider.desktop().clone()))
+            .unwrap_or_else(SessionDesktop::for_current_session);
         let gate = config.privacy.clone().map(|privacy| Arc::new(PrivacyGate::new(privacy, config.display.clone())));
         // Strict --dry-run isolation: never spawn an input worker or initialize OS input handles.
         // Unavailable and Perfuncted backends also do not use the worker thread.
@@ -1429,11 +1583,17 @@ impl DesktopCommandExecutor {
                 driver_factory,
                 coord_mode,
                 discover,
+                desktop.clone(),
                 SignalKeys::new(tty.clone()),
                 gate.clone(),
                 grab,
             )?)
         };
+        let desktop_hook = worker.as_ref().map(|worker| {
+            let hook = worker.release_on_desktop_resume();
+            desktop.on_transition(&hook);
+            hook
+        });
         let curtain = config.privacy.as_ref().map(|privacy| {
             let worker = worker.as_ref().map(InputWorker::release_on_curtain);
             #[cfg(target_os = "linux")]
@@ -1499,6 +1659,7 @@ impl DesktopCommandExecutor {
 
         Ok(Self {
             config,
+            desktop,
             backend,
             coord_mode,
             gate,
@@ -1511,6 +1672,7 @@ impl DesktopCommandExecutor {
             released_lens_pauses: AtomicU64::new(initial_pauses),
             user_takeover: AtomicBool::new(false),
             _curtain: curtain,
+            _desktop_hook: desktop_hook,
             _lens_hook: lens_hook,
             _lens_input: lens_input,
         })
@@ -1518,9 +1680,15 @@ impl DesktopCommandExecutor {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_perfuncted(config: ExecutorConfig, perfuncted: crate::perfuncted::Perfuncted) -> Self {
+        let desktop = config
+            .privacy
+            .as_ref()
+            .map(|privacy| privacy.provider.desktop().clone())
+            .unwrap_or_else(SessionDesktop::for_current_session);
         let gate = config.privacy.clone().map(|privacy| Arc::new(PrivacyGate::new(privacy, config.display.clone())));
         Self {
             config,
+            desktop,
             backend: InputBackendKind::LinuxPerfuncted,
             coord_mode: CoordMode::X11I16,
             gate,
@@ -1532,6 +1700,7 @@ impl DesktopCommandExecutor {
             released_lens_pauses: AtomicU64::new(0),
             user_takeover: AtomicBool::new(false),
             _curtain: None,
+            _desktop_hook: None,
             _lens_hook: None,
             _lens_input: None,
         }
@@ -1709,11 +1878,18 @@ impl DesktopCommandExecutor {
     ) -> InputOutcome {
         let started = Instant::now();
         let is_input = is_input_command(&cmd.kind);
+        let desktop_state = self.desktop.poll();
+        if is_input && cmd.kind != CommandKind::Release && desktop_state.access == DesktopAccess::SwitchedAway {
+            return InputOutcome::Done(command_result(command_id, Err(PlatformError::DesktopPaused), started));
+        }
         let claim = consent::Claim::take(command_id, approvals);
         if is_input
             && cmd.kind != CommandKind::Release
             && let Err(err) = self.release_pending_lens_pauses().await
         {
+            if matches!(err, PlatformError::DesktopPaused) {
+                return InputOutcome::Done(command_result(command_id, Err(PlatformError::DesktopPaused), started));
+            }
             warn!("Failed to release held input after App Lens changed: {err}");
             return InputOutcome::Done(command_result(
                 command_id,
@@ -1721,7 +1897,8 @@ impl DesktopCommandExecutor {
                 started,
             ));
         }
-        let consent = claim.consent(self.gate.as_ref().and_then(|gate| gate.last_sent()));
+        let consent =
+            claim.consent(self.gate.as_ref().and_then(|gate| gate.last_sent()), Some(desktop_state.generation));
         if is_input && cmd.kind != CommandKind::Release {
             self.await_windows(&consent, cancellation).await;
         }
@@ -1906,6 +2083,14 @@ impl DesktopCommandExecutor {
                 "unsupported desktop command: {}",
                 command_kind_label(&cmd.kind)
             )));
+        }
+
+        if cmd.kind != CommandKind::Release {
+            let desktop_state = self.desktop.poll();
+            if desktop_state.access == DesktopAccess::SwitchedAway || consent.outlived_desktop(desktop_state.generation)
+            {
+                return Err(PlatformError::DesktopPaused);
+            }
         }
 
         let (lens, mapped) = loop {
@@ -2149,6 +2334,7 @@ impl DesktopCommandExecutor {
         while (gate.windows_taken_at().is_some_and(|taken| taken < after) || gate.hand_back_keyframe_pending())
             && Instant::now() < deadline
             && !is_command_cancelled(cancellation)
+            && !self.desktop.is_paused()
         {
             tokio::time::sleep(WINDOWS_POLL).await;
         }
@@ -2299,17 +2485,38 @@ fn press_input(
     Ok(())
 }
 
-fn release_input(driver: &mut dyn InputDriver, held: &mut HeldState, input: HeldInput) -> Result<(), PlatformError> {
+fn release_input(
+    driver: &mut dyn InputDriver,
+    held: &mut HeldState,
+    input: HeldInput,
+    desktop: &SessionDesktop,
+) -> Result<(), PlatformError> {
+    let before = desktop.poll();
+    if before.access == DesktopAccess::SwitchedAway {
+        held.record_release_uncertain(input);
+        return Err(PlatformError::DesktopPaused);
+    }
     let result = match input {
         HeldInput::Button(button) => driver.button(button, Direction::Release),
         HeldInput::Key(key) => driver.key(key, Direction::Release),
     };
+    let after = desktop.poll();
+    let switched = after.access == DesktopAccess::SwitchedAway || after.generation != before.generation;
     match result {
-        Ok(()) => match input {
+        Ok(()) if !switched => match input {
             HeldInput::Button(button) => held.record_button_up(button),
             HeldInput::Key(key) => held.record_key_up_on_driver(driver, key),
         },
-        Err(_) => held.record_release_uncertain(input),
+        Ok(()) => {
+            held.record_release_uncertain(input);
+            return Err(PlatformError::DesktopPaused);
+        }
+        Err(_) => {
+            held.record_release_uncertain(input);
+            if switched {
+                return Err(PlatformError::DesktopPaused);
+            }
+        }
     }
     result
 }
@@ -2319,6 +2526,7 @@ fn click_key(
     held: &mut HeldState,
     key: Key,
     guard: &dyn InputGuard,
+    desktop: &SessionDesktop,
 ) -> Result<(), PlatformError> {
     if !driver.supports_split_key_click(key) {
         // Unmapped Unicode characters on Windows fall back to a direction-agnostic Unicode
@@ -2330,7 +2538,7 @@ fn click_key(
 
     let input = HeldInput::Key(key);
     press_input(driver, held, input, guard)?;
-    let release_res = release_input(driver, held, input);
+    let release_res = release_input(driver, held, input, desktop);
 
     // On Linux X11, libxdo's keysequence release for shifted Unicode keysyms (e.g. `+`, `!`)
     // implicitly releases Shift (enigo's xdo backend has no raw keycode API). Re-assert Shift so
@@ -2423,6 +2631,7 @@ fn execute_on_driver(
     held: &mut HeldState,
     cmd: &CommandBody,
     guard: &dyn InputGuard,
+    desktop: &SessionDesktop,
 ) -> Result<Option<String>, PlatformError> {
     match &cmd.kind {
         CommandKind::Move => {
@@ -2441,7 +2650,7 @@ fn execute_on_driver(
             let input = HeldInput::Button(btn);
             for _ in 0..count {
                 press_input(driver, held, input, guard)?;
-                release_input(driver, held, input)?;
+                release_input(driver, held, input, desktop)?;
             }
         }
         CommandKind::Drag => {
@@ -2487,7 +2696,7 @@ fn execute_on_driver(
             let input = HeldInput::Button(btn);
             press_input(driver, held, input, guard)?;
             let move_res = driver.move_mouse_cancellable(drag_tx, drag_ty, drag_coord, guard);
-            let release_res = release_input(driver, held, input);
+            let release_res = release_input(driver, held, input, desktop);
             if let Err(err) = &release_res {
                 warn!("Failed to release drag button {btn:?}: {err}");
             }
@@ -2512,7 +2721,7 @@ fn execute_on_driver(
         }
         CommandKind::Press => {
             let key = parse_press_command(cmd)?;
-            click_key(driver, held, key, guard)?;
+            click_key(driver, held, key, guard, desktop)?;
         }
         CommandKind::Hold => {
             let input = parse_hold_command(cmd)?;
@@ -2523,12 +2732,12 @@ fn execute_on_driver(
             press_input(driver, held, input, guard)?;
             let result = guard.check_cancelled();
             if !already_held && result.is_err() {
-                release_input(driver, held, input)?;
+                release_input(driver, held, input, desktop)?;
             }
             return result.map(|()| None);
         }
         CommandKind::Release => {
-            release_all_on_driver(driver, held, ReleasePassKind::Standard)?;
+            release_all_on_driver(driver, held, ReleasePassKind::Standard, desktop)?;
         }
         CommandKind::Hotkey => {
             let parts = parse_hotkey_command(cmd)?;
@@ -2558,6 +2767,7 @@ fn execute_on_driver(
             let action = (|| {
                 for &modifier in modifiers {
                     guard.check_cancelled()?;
+                    guard.check_desktop()?;
                     if held.is_key_confirmed_held_on_driver(driver, modifier) {
                         continue;
                     }
@@ -2565,12 +2775,12 @@ fn execute_on_driver(
                     press_input(driver, held, input, guard)?;
                     acquired_modifiers.push(input);
                 }
-                click_key(driver, held, final_key, guard)
+                click_key(driver, held, final_key, guard, desktop)
             })();
 
             let mut release_err = None;
             for input in acquired_modifiers.into_iter().rev() {
-                if let Err(err) = release_input(driver, held, input) {
+                if let Err(err) = release_input(driver, held, input, desktop) {
                     warn!("Failed to release hotkey modifier {input:?}: {err}");
                     release_err.get_or_insert(err);
                 }
@@ -2592,10 +2802,25 @@ fn release_all_on_driver(
     driver: &mut dyn InputDriver,
     held: &mut HeldState,
     pass_kind: ReleasePassKind,
+    desktop: &SessionDesktop,
 ) -> Result<(), PlatformError> {
+    if held.is_empty() && !driver.has_any_uncertain_hold() {
+        return Ok(());
+    }
+    let before = desktop.poll();
+    if before.access == DesktopAccess::SwitchedAway {
+        held.mark_all_release_uncertain();
+        return Err(PlatformError::DesktopPaused);
+    }
     let max_attempts = driver.max_release_attempts();
     let tracked = held.snapshot_reverse_with_remaining(max_attempts);
     let outcome = driver.release_held(&tracked, pass_kind);
+    let after = desktop.poll();
+    let switched = after.access == DesktopAccess::SwitchedAway || after.generation != before.generation;
+    if switched {
+        held.mark_all_release_uncertain();
+        return Err(PlatformError::DesktopPaused);
+    }
     held.record_release_pass(&outcome);
     if let Some(err) = outcome.first_error {
         return Err(err);
@@ -3132,6 +3357,7 @@ mod tests {
             Arc::new(move || Ok(live.lock().unwrap().clone())),
             None,
             GrabRoute::default(),
+            None,
         )
         .unwrap();
         (exec, state)
@@ -3841,9 +4067,16 @@ mod tests {
         let mut drag = CommandBody::empty(CommandKind::Drag);
         drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
         drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
-        let result = execute_on_driver(&mut driver, &test_display(), CoordMode::X11I16, &mut held, &drag, &|| {
-            state.lock().unwrap().events.len() >= 2
-        });
+        let desktop = SessionDesktop::for_current_session();
+        let result = execute_on_driver(
+            &mut driver,
+            &test_display(),
+            CoordMode::X11I16,
+            &mut held,
+            &drag,
+            &|| state.lock().unwrap().events.len() >= 2,
+            &desktop,
+        );
         assert_eq!(
             state.lock().unwrap().events,
             [
@@ -3932,9 +4165,16 @@ mod tests {
             let prior = HeldInput::Key(Key::Shift);
             press_input(&mut driver, &mut held, prior, &|| false).unwrap();
             let cmd = parse_dsl_line(line).unwrap();
-            let result = execute_on_driver(&mut driver, &test_display(), CoordMode::X11I16, &mut held, &cmd, &|| {
-                state.lock().unwrap().events.len() >= 2
-            });
+            let desktop = SessionDesktop::for_current_session();
+            let result = execute_on_driver(
+                &mut driver,
+                &test_display(),
+                CoordMode::X11I16,
+                &mut held,
+                &cmd,
+                &|| state.lock().unwrap().events.len() >= 2,
+                &desktop,
+            );
             assert!(result.unwrap_err().to_string().contains("cancelled"));
             assert_eq!(held.snapshot_reverse_with_remaining(None), [(prior, None)]);
             let release = match input {
@@ -4110,6 +4350,7 @@ mod tests {
             }),
             None,
             GrabRoute::default(),
+            None,
         )
         .unwrap();
         assert!(exec.execute("hold", &parse_dsl_line("hold shift").unwrap()).await.ok);
@@ -5151,6 +5392,470 @@ mod tests {
         let (_tx, cancel) = tokio::sync::watch::channel(true);
         let cancelled = exec.validate_text_cancellable("hello", Some(&cancel)).await.unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
+
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+    }
+
+    fn mock_executor_with_desktop(
+        dry_run: bool,
+        desktop: SessionDesktop,
+        privacy: Option<InputPrivacy>,
+    ) -> (DesktopCommandExecutor, Arc<Mutex<MockDriverState>>) {
+        let state = Arc::new(Mutex::new(MockDriverState::default()));
+        let driver_state = Arc::clone(&state);
+        let factory: DriverFactory = Box::new(move |_| {
+            Ok((
+                Box::new(MockDriver { state: driver_state, x11_mode: false }) as Box<dyn InputDriver>,
+                CoordMode::CursorAbsoluteFallback,
+            ))
+        });
+        let exec = DesktopCommandExecutor::new_with_driver_factory_and_desktop(
+            ExecutorConfig {
+                dry_run,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+                privacy,
+            },
+            Arc::new(OverlayState::new()),
+            factory,
+            CoordMode::CursorAbsoluteFallback,
+            desktop,
+        )
+        .unwrap();
+        (exec, state)
+    }
+
+    fn test_desktop_toggle() -> (Arc<AtomicBool>, SessionDesktop) {
+        let switched = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&switched);
+        let desktop = SessionDesktop::with_probe(move || {
+            if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+        });
+        (switched, desktop)
+    }
+
+    #[tokio::test]
+    async fn desktop_pause_rejects_remote_input_live_and_dry_run_without_touching_driver() {
+        for dry_run in [false, true] {
+            let (switched, desktop) = test_desktop_toggle();
+            let (exec, state) = mock_executor_with_desktop(dry_run, desktop, None);
+
+            switched.store(true, Ordering::Release);
+            let mut drag = CommandBody::empty(CommandKind::Drag);
+            drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+            drag.to = Some(CommandPoint { x: 30.0, y: 40.0 });
+            let commands = [
+                ("move", parse_dsl_line("move 10,20").unwrap()),
+                ("click", parse_dsl_line("click 10,20").unwrap()),
+                ("drag", drag),
+                ("scroll", parse_dsl_line("scroll 0,-240").unwrap()),
+                ("type", parse_dsl_line("type hello").unwrap()),
+                ("press", parse_dsl_line("press a").unwrap()),
+                ("hold", parse_dsl_line("hold shift").unwrap()),
+                ("hotkey", parse_dsl_line("hotkey ctrl+c").unwrap()),
+            ];
+            for (label, cmd) in commands {
+                let res = exec.execute("paused", &cmd).await;
+                assert!(!res.ok, "dry_run={dry_run} `{label}` must fail while desktop is paused");
+                assert!(
+                    res.error.as_deref().unwrap_or_default().contains("session desktop paused"),
+                    "dry_run={dry_run} `{label}` error: {:?}",
+                    res.error
+                );
+            }
+            assert!(
+                state.lock().unwrap().events.is_empty(),
+                "dry_run={dry_run} must emit zero driver events while desktop is paused"
+            );
+
+            // Control commands and release (with no holds) still succeed without touching the driver.
+            assert!(exec.execute("rel", &CommandBody::empty(CommandKind::Release)).await.ok);
+            assert!(exec.execute("stop", &CommandBody::empty(CommandKind::Stop)).await.ok);
+            assert!(state.lock().unwrap().events.is_empty());
+
+            // Returning to Active accepts new commands cleanly.
+            switched.store(false, Ordering::Release);
+            let resumed = exec.execute("after", &parse_dsl_line("move 15,25").unwrap()).await;
+            assert!(resumed.ok, "dry_run={dry_run} post-resume move failed: {:?}", resumed.error);
+            if !dry_run {
+                assert_eq!(state.lock().unwrap().events, [DriverEvent::Move { x: 115, y: 75, coord: Coordinate::Abs }]);
+            }
+
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_sequence_desktop_switch_aborts_without_paused_events_and_releases_on_return() {
+        let mut drag = CommandBody::empty(CommandKind::Drag);
+        drag.from = Some(CommandPoint { x: 10.0, y: 20.0 });
+        drag.to = Some(CommandPoint { x: 40.0, y: 60.0 });
+        struct SwitchCase {
+            label: &'static str,
+            cmd: CommandBody,
+            flip_at: usize,
+            expected_before_pause: Vec<DriverEvent>,
+            expected_releases_on_resume: Vec<DriverEvent>,
+        }
+
+        let cases = [
+            SwitchCase {
+                label: "text",
+                cmd: CommandBody { text: Some("abcdefghijkl".into()), ..CommandBody::empty(CommandKind::Text) },
+                flip_at: 1,
+                expected_before_pause: vec![DriverEvent::Text("abcdefgh".into())],
+                expected_releases_on_resume: vec![],
+            },
+            SwitchCase {
+                label: "scroll",
+                cmd: parse_dsl_line("scroll -600,240").unwrap(),
+                flip_at: 1,
+                expected_before_pause: vec![DriverEvent::Scroll { length: -1, axis: Axis::Vertical }],
+                expected_releases_on_resume: vec![],
+            },
+            SwitchCase {
+                label: "double-click",
+                cmd: CommandBody { action: Some("double".into()), ..CommandBody::empty(CommandKind::Click) },
+                flip_at: 1,
+                expected_before_pause: vec![DriverEvent::Button { button: Button::Left, direction: Direction::Press }],
+                expected_releases_on_resume: vec![DriverEvent::Button {
+                    button: Button::Left,
+                    direction: Direction::Release,
+                }],
+            },
+            SwitchCase {
+                label: "drag",
+                cmd: drag,
+                flip_at: 2,
+                expected_before_pause: vec![
+                    DriverEvent::Move { x: 110, y: 70, coord: Coordinate::Abs },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                ],
+                expected_releases_on_resume: vec![DriverEvent::Button {
+                    button: Button::Left,
+                    direction: Direction::Release,
+                }],
+            },
+            SwitchCase {
+                label: "hotkey",
+                cmd: parse_dsl_line("hotkey ctrl+shift+a").unwrap(),
+                flip_at: 2,
+                expected_before_pause: vec![
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                    DriverEvent::Key { key: Key::Shift, direction: Direction::Press },
+                ],
+                expected_releases_on_resume: vec![
+                    DriverEvent::Key { key: Key::Shift, direction: Direction::Release },
+                    DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+                ],
+            },
+        ];
+
+        for SwitchCase { label, cmd, flip_at, expected_before_pause, expected_releases_on_resume } in cases {
+            let (switched, desktop) = test_desktop_toggle();
+            let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), None);
+            let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let switch_flag = Arc::clone(&switched);
+            state.lock().unwrap().on_event = Some(Arc::new(move || {
+                if counter.fetch_add(1, Ordering::AcqRel) + 1 == flip_at {
+                    switch_flag.store(true, Ordering::Release);
+                }
+            }));
+
+            let res = exec.execute(label, &cmd).await;
+            assert!(!res.ok, "{label} must fail on mid-sequence desktop switch");
+            assert!(
+                res.error.as_deref().unwrap_or_default().contains("session desktop paused"),
+                "{label}: {:?}",
+                res.error
+            );
+            assert_eq!(
+                state.lock().unwrap().events,
+                expected_before_pause,
+                "{label}: zero driver events (including releases) may be emitted after switching away"
+            );
+
+            // Returning to Active must release any mid-sequence held keys/buttons cleanly before
+            // the next command executes.
+            state.lock().unwrap().on_event = None;
+            switched.store(false, Ordering::Release);
+            let _ = desktop.poll();
+
+            let next = exec.execute("after", &parse_dsl_line("press enter").unwrap()).await;
+            assert!(next.ok, "{label} post-resume press failed: {:?}", next.error);
+            let mut expected = expected_before_pause;
+            expected.extend(expected_releases_on_resume);
+            expected.extend([
+                DriverEvent::Key { key: Key::Return, direction: Direction::Press },
+                DriverEvent::Key { key: Key::Return, direction: Direction::Release },
+            ]);
+            assert_eq!(state.lock().unwrap().events, expected, "{label} post-resume event sequence");
+
+            std::thread::spawn(move || drop(exec)).join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn held_inputs_defer_release_during_pause_and_unblock_pending_lens_transition_on_return() {
+        use crate::lens::{LensScope, LensSlot, LensTarget};
+        use crate::privacy::{AppMatch, PrivacyMaskProvider, PrivacyPolicyHandle};
+        use crate::window_tracking::WindowRect;
+
+        let (switched, desktop) = test_desktop_toggle();
+        let policy = PrivacyPolicyHandle::default();
+        let provider = Arc::new(PrivacyMaskProvider::new(policy).with_desktop(desktop.clone()));
+        let privacy = InputPrivacy {
+            provider: Arc::clone(&provider),
+            max_snapshot_age: Duration::from_secs(2),
+            settle: Duration::ZERO,
+        };
+        let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), Some(privacy));
+
+        // Hold both a key and a mouse button before UAC appears.
+        assert!(exec.execute("h1", &parse_dsl_line("hold ctrl").unwrap()).await.ok);
+        assert!(exec.execute("h2", &parse_dsl_line("hold left").unwrap()).await.ok);
+        let events_before_pause = state.lock().unwrap().events.len();
+
+        // Switch away (UAC): explicit release_all and Release command must NOT touch the driver.
+        switched.store(true, Ordering::Release);
+        assert!(matches!(exec.release_all().await, Err(PlatformError::DesktopPaused)));
+        let rel_cmd = exec.execute("rel", &CommandBody::empty(CommandKind::Release)).await;
+        assert!(!rel_cmd.ok);
+        assert!(rel_cmd.error.as_deref().unwrap_or_default().contains("session desktop paused"));
+        assert_eq!(state.lock().unwrap().events.len(), events_before_pause);
+
+        // Trigger an App Lens transition during pause while holds exist: release_pending stays true
+        // fail-closed with zero driver calls while paused.
+        let slot: Arc<LensSlot> = Arc::clone(provider.lens());
+        let rect = WindowRect::from(&test_display());
+        let encoded = PictureSize { width: test_display().width, height: test_display().height };
+        let editor_scope = LensScope::from(LensTarget::App(AppMatch {
+            app_id: Some("org.example.Editor".into()),
+            ..AppMatch::default()
+        }));
+        slot.show(editor_scope.clone(), rect, encoded).unwrap();
+        slot.clear();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            slot.release_pending(),
+            "lens transition must remain pending while holds cannot be released during UAC"
+        );
+        assert_eq!(state.lock().unwrap().events.len(), events_before_pause);
+
+        // Desktop returns -> resume hook releases Button::Left + Key::Control and clears lens_ack.
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+        let cleared = tokio::time::timeout(Duration::from_secs(2), async {
+            while slot.release_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(cleared.is_ok(), "pending lens release ack did not clear after desktop return");
+        assert_eq!(
+            state.lock().unwrap().events,
+            [
+                DriverEvent::Key { key: Key::Control, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                DriverEvent::Key { key: Key::Control, direction: Direction::Release },
+            ]
+        );
+
+        // Another App Lens transition during pause with NO holds clears immediately with zero driver calls.
+        let events_after_release = state.lock().unwrap().events.len();
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        slot.show(editor_scope, rect, encoded).unwrap();
+        slot.clear();
+        let immediate = tokio::time::timeout(Duration::from_secs(2), async {
+            while slot.release_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(immediate.is_ok(), "lens transition with no holds should clear immediately during pause");
+        assert_eq!(state.lock().unwrap().events.len(), events_after_release);
+
+        std::thread::spawn(move || drop(exec)).join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn driver_error_preserves_uipi_when_active_and_maps_to_desktop_paused_when_switched() {
+        let (switched, desktop) = test_desktop_toggle();
+        let (exec, state) = mock_executor_with_desktop(false, desktop, None);
+
+        // Genuine UIPI error while desktop stays Active must surface as Input error.
+        state.lock().unwrap().fail_on_move = Some("blocked by UIPI".into());
+        let uipi = exec.execute("m1", &parse_dsl_line("move 10,20").unwrap()).await;
+        assert!(!uipi.ok);
+        assert!(uipi.error.as_deref().unwrap_or_default().contains("blocked by UIPI"), "{:?}", uipi.error);
+
+        // Error that happens right as desktop switches away maps cleanly to DesktopPaused.
+        let flag = Arc::clone(&switched);
+        let err_state = Arc::new(Mutex::new(MockDriverState::default()));
+        struct FailAfterSwitch(Arc<AtomicBool>);
+        impl InputDriver for FailAfterSwitch {
+            fn move_mouse(&mut self, _: i32, _: i32, _: Coordinate) -> Result<(), PlatformError> {
+                self.0.store(true, Ordering::Release);
+                Err(PlatformError::Input("not all input events were sent. they may have been blocked by UIPI".into()))
+            }
+            fn location(&self) -> Result<(i32, i32), PlatformError> {
+                Ok((0, 0))
+            }
+            fn button(&mut self, _: Button, _: Direction) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn scroll(&mut self, _: i32, _: Axis) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn text(&mut self, _: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn key(&mut self, _: Key, _: Direction) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+        let (_, desktop2) = {
+            let f = Arc::clone(&flag);
+            (
+                Arc::clone(&flag),
+                SessionDesktop::with_probe(move || {
+                    if f.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+                }),
+            )
+        };
+        let _ = err_state;
+        let exec2 = DesktopCommandExecutor::new_with_driver_factory_and_desktop(
+            ExecutorConfig {
+                dry_run: false,
+                display: test_display(),
+                ghost: None,
+                force_backend: Some(InputBackendKind::Enigo),
+                privacy: None,
+            },
+            Arc::new(OverlayState::new()),
+            Box::new(move |_| {
+                Ok((Box::new(FailAfterSwitch(flag)) as Box<dyn InputDriver>, CoordMode::CursorAbsoluteFallback))
+            }),
+            CoordMode::CursorAbsoluteFallback,
+            desktop2,
+        )
+        .unwrap();
+        let uac = exec2.execute("m2", &parse_dsl_line("move 10,20").unwrap()).await;
+        assert!(!uac.ok);
+        assert!(uac.error.as_deref().unwrap_or_default().contains("session desktop paused"), "{:?}", uac.error);
+
+        std::thread::spawn(move || {
+            drop(exec);
+            drop(exec2);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn privacy_guards_and_curtain_survive_desktop_pause_with_resume_settle_barrier() {
+        use crate::privacy::{
+            NormalizedRect, PolicyEdit, PolicyOrigin, PrivacyMaskProvider, PrivacyPolicyHandle, RegionKind, RegionMask,
+            RuleScope,
+        };
+        use crate::window_tracking::{
+            WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
+        };
+
+        let (switched, desktop) = test_desktop_toggle();
+        let policy = PrivacyPolicyHandle::default();
+        policy
+            .update(
+                PolicyEdit::AddRegion(RegionMask {
+                    id: "secret".into(),
+                    label: "Secret".into(),
+                    kind: RegionKind::Exclude,
+                    display: None,
+                    rect: NormalizedRect::new(0.0, 0.0, 0.5, 1.0).unwrap(),
+                    enabled: true,
+                    scope: RuleScope::Session,
+                }),
+                PolicyOrigin::Session,
+            )
+            .unwrap();
+        let windows = WindowSnapshotPublisher::new();
+        let publish_editor = |pub_: &WindowSnapshotPublisher| {
+            pub_.publish_query(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![WindowInfo {
+                    id: crate::window_tracking::WindowId(1),
+                    app_id: Some("org.example.Editor".into()),
+                    bounds: WindowRect::from(&test_display()),
+                    is_visible: true,
+                    is_focused: true,
+                    ..WindowInfo::default()
+                }],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            });
+        };
+        publish_editor(&windows);
+        let provider = Arc::new(
+            PrivacyMaskProvider::new(policy.clone())
+                .with_desktop(desktop.clone())
+                .with_windows(windows.clone())
+                .with_video_enabled(true),
+        );
+        let privacy = InputPrivacy {
+            provider: Arc::clone(&provider),
+            max_snapshot_age: Duration::from_millis(200),
+            settle: Duration::from_millis(20),
+        };
+        let (exec, _state) = mock_executor_with_desktop(false, desktop.clone(), Some(privacy));
+
+        // Pause then resume: barrier blocks until post-resume IDR keyframe AND post-settle window snapshot.
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+        let resume_epoch = provider.health().protect_epoch();
+
+        // Spawn publisher + keyframe completion slightly after settle.
+        let win_clone = windows.clone();
+        let prov_clone = Arc::clone(&provider);
+        let settle_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            publish_editor(&win_clone);
+            prov_clone.health().record_keyframe_written(resume_epoch);
+        });
+        // Click into the unmasked right half succeeds after settle barrier completes.
+        let ok_click = exec.execute("c1", &parse_dsl_line("click 1500,500").unwrap()).await;
+        settle_task.await.unwrap();
+        assert!(ok_click.ok, "post-resume unmasked click failed: {:?}", ok_click.error);
+
+        // Region mask on left half is still enforced after resume.
+        let blocked = exec.execute("c2", &parse_dsl_line("click 100,500").unwrap()).await;
+        assert!(!blocked.ok);
+        assert!(
+            blocked.error.as_deref().unwrap_or_default().contains("blocked_by_privacy_policy:masked_region"),
+            "{:?}",
+            blocked.error
+        );
+
+        // Manual /curtain active before pause remains active after resume.
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+        assert!(policy.load().curtain_active());
+        let curtained = exec.execute("c3", &parse_dsl_line("click 1500,500").unwrap()).await;
+        assert!(!curtained.ok);
+        assert!(
+            curtained.error.as_deref().unwrap_or_default().contains("blocked_by_privacy_policy:curtain_active"),
+            "{:?}",
+            curtained.error
+        );
 
         std::thread::spawn(move || drop(exec)).join().unwrap();
     }
