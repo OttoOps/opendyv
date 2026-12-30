@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.0](https://github.com/OttoOps/opendyv/compare/v0.47.1...v0.48.0) - 2026-12-30
+
+### Added
+
+- add opt-in local MCP desktop control
+
+### Fixed
+
+- guard drain handover and poller startup
+- pause Windows sessions during UAC
+- settle App Lens before clicks and retries
+
+### Other
+
+- stabilize desktop pause polling tests
+
 ## [0.47.1](https://github.com/OttoOps/opendyv/compare/v0.47.0...v0.47.1) - 2026-12-28
 
 ### Fixed
