@@ -36,6 +36,16 @@ fn desktop_toggle() -> (Arc<AtomicBool>, SessionDesktop) {
     (switched, desktop)
 }
 
+async fn wait_for_cached_paused(desktop: &SessionDesktop, expected: bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while desktop.cached_paused() != expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("desktop cached_paused did not reach {expected}"));
+}
+
 struct ScriptedCapturer {
     desktop: SessionDesktop,
     next_id: u8,
@@ -83,7 +93,7 @@ async fn capture_handle_pauses_drops_held_frames_resumes_fresh_and_surfaces_unre
     tokio::time::sleep(Duration::from_millis(40)).await;
     // Now switch desktop away (UAC): worker must drop `held` (#1) and stay alive without sending.
     switched.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_cached_paused(&desktop, true).await;
     assert_eq!(frame_rx.recv().await.unwrap().annex_b.as_ref(), numbered_frame(250).annex_b.as_ref());
     assert!(
         tokio::time::timeout(Duration::from_millis(80), frame_rx.recv()).await.is_err(),
@@ -902,9 +912,9 @@ async fn pending_local_confirmation_rejects_pre_uac_command_after_desktop_switch
 
     // UAC switches away and returns while confirmation is pending, then user approves late.
     switched.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    wait_for_cached_paused(&desktop, true).await;
     switched.store(false, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    wait_for_cached_paused(&desktop, false).await;
     publish_terminal(&windows);
     let _ = approve_tx.send(ConfirmResponse::Approved);
 
@@ -1002,7 +1012,7 @@ async fn no_video_session_detects_complete_desktop_switch_during_sleep_and_stops
     tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
     held_shift.store(true, Ordering::Release);
     switched.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_cached_paused(&desktop, true).await;
     switched.store(false, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(2), async {
         while held_shift.load(Ordering::Acquire) || resume_hook_fired.load(Ordering::Acquire) < 1 {
@@ -1029,7 +1039,7 @@ async fn no_video_session_detects_complete_desktop_switch_during_sleep_and_stops
     tokio::time::timeout(Duration::from_secs(2), sleep_entered_rx).await.unwrap().unwrap();
 
     switched.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_cached_paused(&desktop, true).await;
     switched.store(false, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(2), async {
         while resume_hook_fired.load(Ordering::Acquire) < 2 {
@@ -1055,7 +1065,7 @@ async fn no_video_session_detects_complete_desktop_switch_during_sleep_and_stops
 
     // 3. Shutdown while switched away in `--no-video` exits promptly without waiting for return.
     switched.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_cached_paused(&desktop, true).await;
     let _ = shutdown_tx.send(());
     tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
 }
