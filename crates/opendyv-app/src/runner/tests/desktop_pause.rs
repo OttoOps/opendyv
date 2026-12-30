@@ -1069,3 +1069,140 @@ async fn no_video_session_detects_complete_desktop_switch_during_sleep_and_stops
     let _ = shutdown_tx.send(());
     tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn desktop_poller_spawn_failure_aborts_startup_with_cleanup_and_keeps_no_poll_working() {
+    // 1. When a desktop monitor is required (`needs_polling() == true`), thread spawn failure must
+    //    abort startup with context and run teardown cleanup before accepting any command.
+    for with_capture in [false, true] {
+        let (_switched, desktop) = desktop_toggle();
+        assert!(desktop.needs_polling());
+        let (frame_tx, mut frame_rx) = mpsc::channel(2);
+        let capture = if with_capture {
+            let cap_desktop = desktop.clone();
+            let (worker, ready) = CaptureHandle::spawn(Duration::from_millis(20), frame_tx, move |_| {
+                Ok(ScriptedCapturer { desktop: cap_desktop, next_id: 1, fail_with: Arc::default() })
+            })
+            .unwrap();
+            ready.await.unwrap();
+            worker.start();
+            Some(worker)
+        } else {
+            drop(frame_tx);
+            None
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        // Pre-queue a command that must NEVER execute if monitor startup fails.
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("must-not-run", parse_dsl_line("click 10,20").unwrap())],
+            })
+            .await
+            .unwrap();
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(2);
+        let runner = RecordingRunner::new();
+        let overlay = OverlayState::new();
+        let ended = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let ended_sink = Arc::clone(&ended);
+        let observe: Observer = Arc::new(move |ev| {
+            if let SessionEvent::Ended { ok } = ev {
+                ended_sink.lock().unwrap().push(ok);
+            }
+        });
+        let config = EventLoopConfig {
+            desktop,
+            observe: Some(observe),
+            quiet_stdout: true,
+            desktop_poller_spawn_error: Some("synthetic thread limit"),
+            ..Default::default()
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_managed_session(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                capture,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                config,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("startup failure hung")
+        .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("failed to spawn the session desktop monitor thread"), "{chain}");
+        assert!(chain.contains("synthetic thread limit"), "{chain}");
+        assert!(runner.executed.lock().unwrap().is_empty(), "no command may run after desktop poller spawn failure");
+        assert!(runner.release_calls.load(Ordering::Acquire) >= 1, "executor shutdown must run during cleanup");
+        assert_eq!(session.close_calls.load(Ordering::SeqCst), 1, "session transport must close during cleanup");
+        assert_eq!(*ended.lock().unwrap(), [false], "SessionEvent::Ended(false) must be emitted");
+    }
+
+    // 2. When no polling is needed (`needs_polling() == false`), `DesktopPoller` returns Ok(None)
+    //    without spawning a thread and the session accepts commands normally.
+    {
+        let desktop = SessionDesktop::never_paused();
+        assert!(!desktop.needs_polling());
+        assert!(
+            DesktopPoller::spawn_with(desktop.clone(), |_| Err(std::io::Error::other("must not spawn")))
+                .unwrap()
+                .is_none()
+        );
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (mut session, _closed) = FakeSession::new(ev_rx);
+        let sent_results = Arc::clone(&session.sent_results);
+        let mut results_rx = session.results_count_tx.subscribe();
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(2);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let runner = RecordingRunner::new();
+        let overlay = OverlayState::new();
+        let config = EventLoopConfig {
+            desktop,
+            quiet_stdout: true,
+            desktop_poller_spawn_error: Some("must not spawn"),
+            ..Default::default()
+        };
+        let driver = tokio::spawn(async move {
+            run_managed_session(
+                &mut session,
+                &runner,
+                &overlay,
+                None,
+                None,
+                None,
+                &mut frame_rx,
+                &mut stdin_rx,
+                config,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![ready_update("ok-no-poll", parse_dsl_line("click 10,20").unwrap())],
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), results_rx.wait_for(|&n| n >= 1)).await.unwrap().unwrap();
+        {
+            let results = sent_results.lock().unwrap();
+            assert!(results.iter().flat_map(|(_, r)| r).any(|r| r.command_id == "ok-no-poll" && r.ok));
+        }
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), driver).await.unwrap().unwrap().unwrap();
+    }
+}

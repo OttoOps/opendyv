@@ -60,6 +60,8 @@ struct DesktopInner {
     generation: AtomicU64,
     polls_os: bool,
     hooks: Mutex<Vec<Weak<DesktopHook>>>,
+    #[cfg(test)]
+    before_guard_drop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shared session desktop monitor used by capture, input, privacy, and runner loops to detect
@@ -110,6 +112,14 @@ impl SessionDesktop {
         Self::from_probe(probe, true)
     }
 
+    /// Creates an always-active desktop monitor that needs no background polling, matching the
+    /// non-Windows production path on every OS for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn never_paused() -> Self {
+        Self::from_probe(|| DesktopAccess::Active, false)
+    }
+
     fn from_probe(probe: impl Fn() -> DesktopAccess + Send + Sync + 'static, polls_os: bool) -> Self {
         Self {
             inner: Arc::new(DesktopInner {
@@ -120,6 +130,8 @@ impl SessionDesktop {
                 generation: AtomicU64::new(0),
                 polls_os,
                 hooks: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                before_guard_drop: Mutex::new(None),
             }),
         }
     }
@@ -187,18 +199,28 @@ impl SessionDesktop {
             return;
         }
 
-        struct DrainGuard<'a>(&'a DesktopInner);
+        struct DrainGuard<'a> {
+            inner: &'a DesktopInner,
+            owner: ThreadId,
+            armed: bool,
+        }
         impl Drop for DrainGuard<'_> {
             fn drop(&mut self) {
-                let mut notify = self.0.notify.lock().unwrap_or_else(PoisonError::into_inner);
+                if !self.armed {
+                    return;
+                }
+                let mut notify = self.inner.notify.lock().unwrap_or_else(PoisonError::into_inner);
+                if notify.active_thread != Some(self.owner) {
+                    return;
+                }
                 if let Some(generation) = notify.draining_generation.take() {
                     notify.delivered_generation = notify.delivered_generation.max(generation);
                 }
                 notify.active_thread = None;
-                self.0.notify_cv.notify_all();
+                self.inner.notify_cv.notify_all();
             }
         }
-        let _guard = DrainGuard(&self.inner);
+        let mut guard = DrainGuard { inner: &self.inner, owner: me, armed: true };
 
         loop {
             let next = {
@@ -213,7 +235,9 @@ impl SessionDesktop {
                         access
                     }
                     None => {
+                        debug_assert_eq!(notify.active_thread, Some(me));
                         notify.active_thread = None;
+                        guard.armed = false;
                         self.inner.notify_cv.notify_all();
                         break;
                     }
@@ -228,6 +252,11 @@ impl SessionDesktop {
                 hook(next);
             }
         }
+        #[cfg(test)]
+        if let Some(cb) = self.inner.before_guard_drop.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            cb();
+        }
+        drop(guard);
     }
 
     /// Returns whether the last polled state was [`DesktopAccess::SwitchedAway`], without invoking
@@ -647,6 +676,113 @@ mod tests {
         assert!(armed_when_returned, "resume barrier must be armed before Active poll returns");
         assert!(resume_armed.load(Ordering::Acquire), "late pause hook must never overwrite resume barrier");
         assert_eq!(*order.lock().unwrap(), [DesktopAccess::SwitchedAway, DesktopAccess::Active]);
+    }
+
+    #[test]
+    fn drain_guard_drop_after_normal_release_never_steals_next_owners_generation() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&switched);
+        let desktop = SessionDesktop::with_probe(move || {
+            if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+        });
+
+        let resume_armed = Arc::new(AtomicBool::new(false));
+        let (a_at_guard_drop_tx, a_at_guard_drop_rx) = mpsc::channel();
+        let (let_a_drop_tx, let_a_drop_rx) = mpsc::channel();
+        let let_a_drop_rx = Arc::new(Mutex::new(let_a_drop_rx));
+        let a_once = Arc::new(AtomicBool::new(false));
+        *desktop.inner.before_guard_drop.lock().unwrap() = Some(Arc::new(move || {
+            if !a_once.swap(true, Ordering::AcqRel) {
+                let _ = a_at_guard_drop_tx.send(());
+                let _ = let_a_drop_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            }
+        }));
+
+        let (b_entered_active_tx, b_entered_active_rx) = mpsc::channel();
+        let (release_b_tx, release_b_rx) = mpsc::channel();
+        let release_b_rx = Arc::new(Mutex::new(release_b_rx));
+        let armed_hook = Arc::clone(&resume_armed);
+        let hook: Arc<DesktopHook> = Arc::new(move |access| {
+            if access == DesktopAccess::Active {
+                let _ = b_entered_active_tx.send(());
+                let _ = release_b_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                armed_hook.store(true, Ordering::Release);
+            }
+        });
+        desktop.on_transition(&hook);
+
+        // 1. Thread A drains SwitchedAway (gen 1), releases active_thread under notify, and
+        //    pauses right before its DrainGuard drops.
+        switched.store(true, Ordering::Release);
+        let da = desktop.clone();
+        let ta = std::thread::spawn(move || da.poll());
+        a_at_guard_drop_rx.recv_timeout(Duration::from_secs(2)).expect("thread A did not reach guard drop seam");
+
+        // 2. While Thread A is paused before DrainGuard::drop, Thread B claims ownership for
+        //    Active (gen 2), pops gen 2, and stalls inside the Active hook before arming the barrier.
+        switched.store(false, Ordering::Release);
+        let db = desktop.clone();
+        let tb = std::thread::spawn(move || db.poll());
+        b_entered_active_rx.recv_timeout(Duration::from_secs(2)).expect("thread B did not claim Active hook");
+
+        // 3. Now let Thread A's DrainGuard drop while Thread B owns active_thread & gen 2.
+        let _ = let_a_drop_tx.send(());
+        let sa = ta.join().unwrap();
+        assert_eq!((sa.access, sa.generation), (DesktopAccess::SwitchedAway, 1));
+
+        // 4. Thread C calls poll() while Thread B is still stalled inside Active hook. If A's
+        //    Drop stole B's draining_generation, C would return Active with resume_armed == false.
+        let (c_done_tx, c_done_rx) = mpsc::channel();
+        let dc = desktop.clone();
+        let armed_c = Arc::clone(&resume_armed);
+        let tc = std::thread::spawn(move || {
+            let state = dc.poll();
+            let _ = c_done_tx.send((state, armed_c.load(Ordering::Acquire)));
+        });
+        assert!(
+            c_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "thread C must wait for thread B's Active hook instead of seeing stolen delivery"
+        );
+
+        // 5. Release Thread B's Active hook -> barrier arms, then both B and C complete cleanly.
+        let _ = release_b_tx.send(());
+        let sb = tb.join().unwrap();
+        let (sc, armed_when_c_returned) = c_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        tc.join().unwrap();
+        assert_eq!((sb.access, sb.generation), (DesktopAccess::Active, 2));
+        assert_eq!((sc.access, sc.generation), (DesktopAccess::Active, 2));
+        assert!(armed_when_c_returned, "resume barrier must be armed before thread C returns Active");
+    }
+
+    #[test]
+    fn drain_guard_recovers_ownership_and_advances_generation_if_a_hook_panics() {
+        let switched = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&switched);
+        let desktop = SessionDesktop::with_probe(move || {
+            if flag.load(Ordering::Acquire) { DesktopAccess::SwitchedAway } else { DesktopAccess::Active }
+        });
+
+        let resumed_seen = Arc::new(AtomicBool::new(false));
+        let resumed_hook = Arc::clone(&resumed_seen);
+        let hook: Arc<DesktopHook> = Arc::new(move |access| match access {
+            DesktopAccess::SwitchedAway => panic!("synthetic hook panic"),
+            DesktopAccess::Active => resumed_hook.store(true, Ordering::Release),
+        });
+        desktop.on_transition(&hook);
+
+        switched.store(true, Ordering::Release);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| desktop.poll()));
+        assert!(panicked.is_err());
+
+        // Subsequent transition on another thread must not hang and must deliver Active cleanly.
+        switched.store(false, Ordering::Release);
+        let d2 = desktop.clone();
+        let state = std::thread::spawn(move || d2.poll()).join().unwrap();
+        assert_eq!((state.access, state.generation), (DesktopAccess::Active, 2));
+        assert!(resumed_seen.load(Ordering::Acquire));
     }
 
     #[cfg(target_os = "windows")]
