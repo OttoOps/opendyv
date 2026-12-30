@@ -706,6 +706,7 @@ impl PrivacyGate {
         }
         let asking = Asking {
             revision: state.revision(),
+            desktop_generation: desktop.generation,
             consent,
             moment,
             held: &input.held,
@@ -909,6 +910,7 @@ enum End {
 /// while it runs, and which of the command's approvals it has used.
 struct Asking<'a> {
     revision: u64,
+    desktop_generation: u64,
     consent: &'a Consent,
     moment: Moment,
     held: &'a Held,
@@ -922,7 +924,7 @@ impl Asking<'_> {
     /// which is not the command the model sent. When the held keys are known only on the input
     /// worker, it leaves the ask to that worker's check.
     fn ask(&self, gate: InputGate, target: &Target) -> Result<(), PlatformError> {
-        let request = ConfirmationRequest::new(gate, self.revision, target.clone());
+        let request = ConfirmationRequest::new(gate, self.revision, self.desktop_generation, target.clone());
         match (self.consent.ask(request, self.moment, &mut self.used.borrow_mut()), self.held) {
             (Err(PlatformError::ConfirmationRequired(_)), Held::Deferred) => Ok(()),
             (Err(PlatformError::ConfirmationRequired(_)), Held::Known { keys, .. }) if !keys.is_empty() => {

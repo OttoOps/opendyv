@@ -70,12 +70,13 @@ pub struct ConfirmationRequest {
     command_id: String,
     gate: InputGate,
     revision: u64,
+    desktop_generation: u64,
     target: Target,
 }
 
 impl ConfirmationRequest {
-    pub(super) fn new(gate: InputGate, revision: u64, target: Target) -> Self {
-        Self { command_id: String::new(), gate, revision, target }
+    pub(super) fn new(gate: InputGate, revision: u64, desktop_generation: u64, target: Target) -> Self {
+        Self { command_id: String::new(), gate, revision, desktop_generation, target }
     }
 
     pub(super) fn for_command(mut self, command_id: &str) -> Self {
@@ -118,12 +119,14 @@ impl ConfirmationRequest {
             command_id: self.command_id.clone(),
             gate: self.gate,
             revision: self.revision,
+            desktop_generation: self.desktop_generation,
             target: self.target.clone(),
         }
     }
 
     fn asks_the_same(&self, other: &Self) -> bool {
-        (self.gate, self.revision, &self.target) == (other.gate, other.revision, &other.target)
+        (self.gate, self.revision, self.desktop_generation, &self.target)
+            == (other.gate, other.revision, other.desktop_generation, &other.target)
     }
 }
 
@@ -135,6 +138,16 @@ pub struct InputApproval {
     request: ConfirmationRequest,
     taken: AtomicBool,
     approved_at: Instant,
+}
+
+impl InputApproval {
+    pub(super) fn command_id(&self) -> &str {
+        &self.request.command_id
+    }
+
+    pub(super) fn desktop_generation(&self) -> u64 {
+        self.request.desktop_generation
+    }
 }
 
 /// The approvals one run took. They stay taken, so no other run can use them, unless the run
@@ -271,7 +284,7 @@ mod tests {
     #[test]
     fn one_run_at_a_time_takes_an_approval_and_only_a_new_ask_hands_it_back() {
         let target = Target::of(&WindowInfo { app_id: Some("org.gnome.Terminal".into()), ..WindowInfo::default() });
-        let request = ConfirmationRequest::new(InputGate::ConfirmOnTerminalType, 1, target).for_command("c");
+        let request = ConfirmationRequest::new(InputGate::ConfirmOnTerminalType, 1, 0, target).for_command("c");
         let approvals = [request.approve()];
         let first = Claim::take("c", &approvals);
         assert_eq!(first.consent(None, None).approvals.len(), 1);

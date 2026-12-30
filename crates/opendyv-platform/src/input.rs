@@ -1898,7 +1898,13 @@ impl DesktopCommandExecutor {
         let started = Instant::now();
         let is_input = is_input_command(&cmd.kind);
         let desktop_state = self.desktop.poll();
-        if is_input && cmd.kind != CommandKind::Release && desktop_state.access == DesktopAccess::SwitchedAway {
+        if is_input
+            && cmd.kind != CommandKind::Release
+            && (desktop_state.access == DesktopAccess::SwitchedAway
+                || approvals.iter().any(|approval| {
+                    approval.command_id() == command_id && approval.desktop_generation() != desktop_state.generation
+                }))
+        {
             return InputOutcome::Done(command_result(command_id, Err(PlatformError::DesktopPaused), started));
         }
         let claim = consent::Claim::take(command_id, approvals);
@@ -6032,5 +6038,73 @@ mod tests {
         assert!(dropped.is_ok(), "dropping executor hung while desktop was paused");
         dropped.unwrap().unwrap();
         assert_eq!(state.lock().unwrap().events.len(), events_before_pause);
+    }
+
+    #[tokio::test]
+    async fn confirmation_approval_from_before_desktop_switch_is_rejected_after_resume() {
+        use crate::privacy::{
+            InputGateConfig, PrivacyMaskProvider, PrivacyPolicy, PrivacyPolicyHandle, PrivacyProfile,
+        };
+        use crate::window_tracking::{
+            WindowInfo, WindowQuery, WindowRect, WindowSnapshotPublisher, WindowTrackingCapability,
+        };
+
+        let (switched, desktop) = test_desktop_toggle();
+        let policy = PrivacyPolicyHandle::new(
+            PrivacyProfile::Default,
+            PrivacyPolicy {
+                input_gates: InputGateConfig { confirm_on_terminal_type: true, ..InputGateConfig::default() },
+                ..PrivacyPolicy::default()
+            },
+        )
+        .unwrap();
+        let windows = WindowSnapshotPublisher::new();
+        let publish_terminal = |pub_: &WindowSnapshotPublisher| {
+            pub_.publish_query(WindowQuery {
+                taken_at: Instant::now(),
+                capability: WindowTrackingCapability::Full,
+                windows: vec![WindowInfo {
+                    id: crate::window_tracking::WindowId(1),
+                    app_id: Some("org.gnome.Terminal".into()),
+                    bounds: WindowRect::from(&test_display()),
+                    is_visible: true,
+                    is_focused: true,
+                    ..WindowInfo::default()
+                }],
+                shown_workspaces: Vec::new(),
+                focus_known: true,
+                popups_known: true,
+            });
+        };
+        publish_terminal(&windows);
+        let provider =
+            Arc::new(PrivacyMaskProvider::new(policy).with_desktop(desktop.clone()).with_windows(windows.clone()));
+        let privacy = InputPrivacy {
+            provider: Arc::clone(&provider),
+            max_snapshot_age: Duration::from_secs(2),
+            settle: Duration::ZERO,
+        };
+        let (exec, state) = mock_executor_with_desktop(false, desktop.clone(), Some(privacy));
+        let cmd = CommandBody { text: Some("secret".into()), ..CommandBody::empty(CommandKind::Text) };
+
+        let InputOutcome::Confirm(req) = exec.execute_confirmable("t1", &cmd, None, &[]).await else {
+            panic!("expected terminal confirmation request");
+        };
+        // Desktop switches away and back while confirmation is pending.
+        switched.store(true, Ordering::Release);
+        let _ = desktop.poll();
+        switched.store(false, Ordering::Release);
+        let _ = desktop.poll();
+        publish_terminal(&windows);
+
+        let approval = req.approve();
+        let InputOutcome::Done(res) = exec.execute_confirmable("t1", &cmd, None, &[approval]).await else {
+            panic!("stale pre-switch approval must not re-prompt or execute");
+        };
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap_or_default().contains("session desktop paused"), "{:?}", res.error);
+        assert!(state.lock().unwrap().events.is_empty(), "pre-switch command must never reach driver");
+
+        std::thread::spawn(move || drop(exec)).join().unwrap();
     }
 }

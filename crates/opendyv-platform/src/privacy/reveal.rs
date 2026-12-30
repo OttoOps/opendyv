@@ -366,9 +366,6 @@ impl PrivacyMaskProvider {
         let limit = staleness_limit(fps);
         let windows = publisher.refresh_after(tracker, |taken_at| self.end_after_gap(taken_at, display, limit));
         self.follow_focus(&windows, display, limit);
-        if !windows.is_failed() {
-            self.mark_desktop_resume_windows_settled(windows.taken_at());
-        }
     }
 
     /// Ends every reveal that follows focus when the tracker read nothing for more than `limit`
